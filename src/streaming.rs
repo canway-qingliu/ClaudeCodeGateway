@@ -435,6 +435,7 @@ fn generate_message_id() -> String {
 pub fn create_anthropic_stream(
     response: reqwest::Response,
     model: String,
+    request_id: String,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
     let mut converter = StreamConverter::new(model);
 
@@ -445,6 +446,8 @@ pub fn create_anthropic_stream(
         let mut buffer = String::new();
         let mut stream = response.bytes_stream();
         let mut last_finish_reason: Option<String> = None;
+        let mut chunk_count: u32 = 0;
+        let stream_start = std::time::Instant::now();
 
         while let Some(chunk_result) = stream.next().await {
             match chunk_result {
@@ -468,13 +471,20 @@ pub fn create_anthropic_stream(
                         let data = &sse_line[6..]; // Skip "data: "
 
                         if data == "[DONE]" {
-                            // Emit closing events
                             let finish_reason = last_finish_reason.as_deref();
                             for sse in converter.done_events(finish_reason) {
                                 yield Ok(sse_data_to_event(sse));
                             }
+                            let elapsed = stream_start.elapsed();
+                            tracing::info!(
+                                "[req:{request_id}] ✓ Stream complete: {chunk_count} chunks in {:.0}ms (stop_reason={})",
+                                elapsed.as_secs_f64() * 1000.0,
+                                finish_reason.unwrap_or("unknown")
+                            );
                             return;
                         }
+
+                        chunk_count += 1;
 
                         // Capture finish_reason from the chunk for later use in done_events
                         if let Ok(parsed) = serde_json::from_str::<OpenAIStreamChunk>(data) {
@@ -492,12 +502,17 @@ pub fn create_anthropic_stream(
                     }
                 }
                 Err(e) => {
-                    tracing::error!("Error reading from backend stream: {e}");
-                    // Emit closing events on error
+                    tracing::error!(
+                        "[req:{request_id}] Stream read error after {chunk_count} chunks: {e}"
+                    );
                     let finish_reason = last_finish_reason.as_deref();
                     for sse in converter.done_events(finish_reason) {
                         yield Ok(sse_data_to_event(sse));
                     }
+                    tracing::info!(
+                        "[req:{request_id}] ✗ Stream aborted after {:.0}ms ({chunk_count} chunks)",
+                        stream_start.elapsed().as_secs_f64() * 1000.0
+                    );
                     return;
                 }
             }
@@ -505,6 +520,9 @@ pub fn create_anthropic_stream(
 
         // Stream ended without [DONE] — emit closing events anyway
         if !converter.is_done() {
+            tracing::warn!(
+                "[req:{request_id}] Stream ended without [DONE] after {chunk_count} chunks, emitting closing events"
+            );
             let finish_reason = last_finish_reason.as_deref();
             for sse in converter.done_events(finish_reason) {
                 yield Ok(sse_data_to_event(sse));

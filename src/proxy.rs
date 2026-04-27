@@ -13,11 +13,20 @@ pub struct AppState {
     pub http_client: Client,
 }
 
+fn generate_request_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{:08x}", (nanos & 0xFFFFFFFF) as u32)
+}
+
 pub async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
 ) -> Response {
     let start = Instant::now();
+    let rid = generate_request_id();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
@@ -26,7 +35,7 @@ pub async fn proxy_handler(
     let body_bytes = match axum::body::to_bytes(body, 10 * 1024 * 1024).await {
         Ok(b) => b,
         Err(e) => {
-            tracing::error!("Failed to read request body: {e}");
+            tracing::error!("[req:{rid}] Failed to read request body: {e}");
             return protocol::anthropic_error_response(
                 &protocol::invalid_request_error("Failed to read request body"),
                 StatusCode::BAD_REQUEST,
@@ -34,67 +43,76 @@ pub async fn proxy_handler(
         }
     };
 
-    // Return 400 for empty body (e.g. health checks or preflight requests)
     if body_bytes.is_empty() {
+        tracing::debug!("[req:{rid}] Empty request body on {path}");
         return protocol::anthropic_error_response(
             &protocol::invalid_request_error("Request body is empty"),
             StatusCode::BAD_REQUEST,
         );
     }
 
-    // Parse request as Anthropic format
+    // ── Phase 1: Parse Anthropic request ──────────────────────────────────
+    let t_parse_start = Instant::now();
     let anthropic_req: AnthropicRequest = match serde_json::from_slice(&body_bytes) {
         Ok(req) => req,
         Err(e) => {
-            tracing::warn!("Failed to parse Anthropic request: {e}");
+            tracing::warn!("[req:{rid}] Failed to parse Anthropic request: {e}");
+            tracing::debug!("[req:{rid}] Raw body: {}", String::from_utf8_lossy(&body_bytes));
             return protocol::anthropic_error_response(
                 &protocol::invalid_request_error(&format!("Invalid request format: {e}")),
                 StatusCode::BAD_REQUEST,
             );
         }
     };
+    let t_parse = t_parse_start.elapsed();
 
-    // Store original model name for response
     let original_model = anthropic_req.model.clone();
-
-    // Check if streaming is requested
     let is_stream = anthropic_req.stream == Some(true);
+    let msg_count = anthropic_req.messages.len();
+    let has_tools = anthropic_req.tools.is_some();
+    let tool_count = anthropic_req.tools.as_ref().map(|t| t.len()).unwrap_or(0);
 
-    // Convert Anthropic request to OpenAI format
+    tracing::info!(
+        "[req:{rid}] → {} {} (model={}, stream={}, msgs={}, tools={})",
+        method, path, original_model, is_stream, msg_count,
+        if has_tools { format!("{}", tool_count) } else { "none".to_string() }
+    );
+
+    // ── Phase 2: Convert to OpenAI format ─────────────────────────────────
+    let t_convert_start = Instant::now();
     let openai_req = match protocol::anthropic_to_openai_request(
         anthropic_req,
         &state.config.model_mapping,
     ) {
         Ok(req) => req,
         Err(err) => {
+            tracing::error!("[req:{rid}] Protocol conversion failed");
             return protocol::anthropic_error_response(&err, StatusCode::BAD_REQUEST);
         }
     };
-
-    // Serialize OpenAI request
     let openai_body = serde_json::to_vec(&openai_req).unwrap();
+    let t_convert = t_convert_start.elapsed();
+
     tracing::debug!(
-        "OpenAI request body: {}",
+        "[req:{rid}] Converted: model→{} ({} bytes) in {:.1}ms",
+        openai_req.model, openai_body.len(), t_parse.as_secs_f64() * 1000.0
+    );
+    tracing::debug!(
+        "[req:{rid}] OpenAI request body:\n{}",
         String::from_utf8_lossy(&openai_body)
     );
 
-    // Build forwarded URL: rewrite /v1/messages -> /v1/chat/completions
+    // ── Phase 3: Forward to backend ───────────────────────────────────────
     let backend_url = state.config.backend.url.trim_end_matches('/');
     let forward_path = parts.uri.path().replace("/v1/messages", "/v1/chat/completions");
     let forward_url = format!("{}{}", backend_url, forward_path);
 
-    // Transform headers: remove Anthropic-specific, add Authorization Bearer
     let mut headers = reqwest::header::HeaderMap::new();
     let mut api_key: Option<String> = None;
 
     for (name, value) in parts.headers.iter() {
         let name_str = name.as_str();
-        // Skip hop-by-hop and Anthropic-specific headers
-        if name_str == "host"
-            || name_str == "anthropic-version"
-            || name_str == "x-api-key"
-        {
-            // Capture x-api-key value for Bearer token conversion
+        if name_str == "host" || name_str == "anthropic-version" || name_str == "x-api-key" {
             if name_str == "x-api-key" {
                 if let Ok(v) = value.to_str() {
                     api_key = Some(v.to_string());
@@ -107,7 +125,6 @@ pub async fn proxy_handler(
         }
     }
 
-    // Set Authorization header from captured x-api-key
     if let Some(key) = api_key {
         if let Ok(auth_value) =
             reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key))
@@ -116,12 +133,17 @@ pub async fn proxy_handler(
         }
     }
 
-    // Ensure content-type is set
     headers.insert(
         reqwest::header::CONTENT_TYPE,
         reqwest::header::HeaderValue::from_static("application/json"),
     );
 
+    tracing::debug!(
+        "[req:{rid}] → Backend: POST {} ({} bytes)",
+        forward_url, openai_body.len()
+    );
+
+    let t_backend_start = Instant::now();
     let result = state
         .http_client
         .request(method.clone(), &forward_url)
@@ -133,35 +155,41 @@ pub async fn proxy_handler(
     match result {
         Ok(resp) => {
             let status = resp.status();
-            let elapsed = start.elapsed();
+            let t_backend = t_backend_start.elapsed();
+
             tracing::info!(
-                "method={} path={} forward_path={} status={} elapsed={:?} stream={}",
-                method,
-                path,
-                forward_path,
-                status.as_u16(),
-                elapsed,
-                is_stream,
+                "[req:{rid}] ← Backend: {} {} in {:.0}ms",
+                status.as_u16(), status.canonical_reason().unwrap_or("Unknown"),
+                t_backend.as_secs_f64() * 1000.0
             );
 
-            // Log backend error body for debugging
+            // ── Backend error path ────────────────────────────────────────
             if !status.is_success() {
                 let error_body = resp.bytes().await.unwrap_or_default();
                 let error_str = String::from_utf8_lossy(&error_body);
                 tracing::warn!(
-                    "Backend error response (status={}): {}",
-                    status.as_u16(),
-                    error_str
+                    "[req:{rid}] Backend error response (status={}):\n{}",
+                    status.as_u16(), error_str
                 );
-                let status_code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                let total = start.elapsed();
+                tracing::info!(
+                    "[req:{rid}] ✗ Failed in {:.0}ms (parse={:.1}ms, convert={:.1}ms, backend={:.0}ms)",
+                    total.as_secs_f64() * 1000.0,
+                    t_parse.as_secs_f64() * 1000.0,
+                    t_convert.as_secs_f64() * 1000.0,
+                    t_backend.as_secs_f64() * 1000.0
+                );
+                let status_code =
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
                 let error = protocol::openai_error_to_anthropic(status.as_u16(), &error_str);
                 return protocol::anthropic_error_response(&error, status_code);
             }
 
-            // Streaming path: convert OpenAI SSE to Anthropic SSE
-            if is_stream && status.is_success() {
+            // ── Streaming path ────────────────────────────────────────────
+            if is_stream {
+                tracing::info!("[req:{rid}] Streaming started, converting SSE events...");
                 let stream =
-                    crate::streaming::create_anthropic_stream(resp, original_model);
+                    crate::streaming::create_anthropic_stream(resp, original_model, rid.clone());
                 let sse = Sse::new(stream).keep_alive(
                     axum::response::sse::KeepAlive::new()
                         .interval(Duration::from_secs(30)),
@@ -169,72 +197,84 @@ pub async fn proxy_handler(
                 return sse.into_response();
             }
 
-            // Non-streaming path: read full body and convert
+            // ── Non-streaming path ────────────────────────────────────────
             let body_bytes = resp.bytes().await.unwrap_or_default();
             let body_str = String::from_utf8_lossy(&body_bytes);
 
-            if status.is_success() {
-                // Parse OpenAI response and convert to Anthropic format
-                match serde_json::from_str::<crate::types::OpenAIResponse>(&body_str) {
-                    Ok(openai_resp) => {
-                        let anthropic_resp =
-                            protocol::openai_to_anthropic_response(&openai_resp, &original_model);
-                        let response_body = serde_json::to_string(&anthropic_resp)
-                            .unwrap_or_else(|e| {
-                                tracing::error!("Failed to serialize Anthropic response: {e}");
-                                r#"{"type":"error","error":{"type":"api_error","message":"Internal serialization error"}}"#.to_string()
-                            });
-                        (
-                            StatusCode::OK,
-                            [(axum::http::header::CONTENT_TYPE, "application/json")],
-                            response_body,
-                        )
-                            .into_response()
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to parse OpenAI response: {e}");
-                        protocol::anthropic_error_response(
-                            &protocol::backend_unreachable_error(
-                                "Failed to parse backend response",
-                            ),
-                            StatusCode::BAD_GATEWAY,
-                        )
-                    }
+            tracing::debug!(
+                "[req:{rid}] Backend response body ({} bytes):\n{}",
+                body_bytes.len(), body_str
+            );
+
+            let t_response_start = Instant::now();
+            match serde_json::from_str::<crate::types::OpenAIResponse>(&body_str) {
+                Ok(openai_resp) => {
+                    let anthropic_resp =
+                        protocol::openai_to_anthropic_response(&openai_resp, &original_model);
+                    let response_body = serde_json::to_string(&anthropic_resp)
+                        .unwrap_or_else(|e| {
+                            tracing::error!("[req:{rid}] Failed to serialize Anthropic response: {e}");
+                            r#"{"type":"error","error":{"type":"api_error","message":"Internal serialization error"}}"#.to_string()
+                        });
+                    let t_response = t_response_start.elapsed();
+                    let total = start.elapsed();
+
+                    tracing::info!(
+                        "[req:{rid}] ✓ Complete in {:.0}ms (parse={:.1}ms, convert={:.1}ms, backend={:.0}ms, response={:.1}ms)",
+                        total.as_secs_f64() * 1000.0,
+                        t_parse.as_secs_f64() * 1000.0,
+                        t_convert.as_secs_f64() * 1000.0,
+                        t_backend.as_secs_f64() * 1000.0,
+                        t_response.as_secs_f64() * 1000.0
+                    );
+
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        response_body,
+                    )
+                        .into_response()
                 }
-            } else {
-                // Non-200: convert error to Anthropic format
-                let status_code =
-                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-                let error = protocol::openai_error_to_anthropic(status.as_u16(), &body_str);
-                protocol::anthropic_error_response(&error, status_code)
+                Err(e) => {
+                    tracing::error!("[req:{rid}] Failed to parse OpenAI response: {e}");
+                    let total = start.elapsed();
+                    tracing::info!(
+                        "[req:{rid}] ✗ Response parse failed in {:.0}ms",
+                        total.as_secs_f64() * 1000.0
+                    );
+                    protocol::anthropic_error_response(
+                        &protocol::backend_unreachable_error("Failed to parse backend response"),
+                        StatusCode::BAD_GATEWAY,
+                    )
+                }
             }
         }
         Err(e) => {
-            let elapsed = start.elapsed();
+            let t_backend = t_backend_start.elapsed();
+            let total = start.elapsed();
             if e.is_timeout() {
                 tracing::error!(
-                    "method={} path={} error=timeout elapsed={:?}",
-                    method,
-                    path,
-                    elapsed
+                    "[req:{rid}] Backend timeout after {:.0}ms",
+                    t_backend.as_secs_f64() * 1000.0
                 );
             } else if e.is_connect() {
                 tracing::error!(
-                    "method={} path={} error=connection_failed ({}) elapsed={:?}",
-                    method,
-                    path,
-                    e,
-                    elapsed
+                    "[req:{rid}] Backend connection failed: {e} ({:.0}ms)",
+                    t_backend.as_secs_f64() * 1000.0
                 );
             } else {
                 tracing::error!(
-                    "method={} path={} error={} elapsed={:?}",
-                    method,
-                    path,
-                    e,
-                    elapsed
+                    "[req:{rid}] Backend request error: {e} ({:.0}ms)",
+                    t_backend.as_secs_f64() * 1000.0
                 );
             }
+            tracing::info!(
+                "[req:{rid}] ✗ Failed in {:.0}ms (parse={:.1}ms, convert={:.1}ms, backend={:.0}ms)",
+                total.as_secs_f64() * 1000.0,
+                t_parse.as_secs_f64() * 1000.0,
+                t_convert.as_secs_f64() * 1000.0,
+                t_backend.as_secs_f64() * 1000.0
+            );
             protocol::anthropic_error_response(
                 &protocol::backend_unreachable_error(&e.to_string()),
                 StatusCode::BAD_GATEWAY,
