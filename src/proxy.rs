@@ -1,9 +1,9 @@
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Response, Sse};
 use reqwest::Client;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::protocol;
 use crate::types::AnthropicRequest;
@@ -48,6 +48,9 @@ pub async fn proxy_handler(
 
     // Store original model name for response
     let original_model = anthropic_req.model.clone();
+
+    // Check if streaming is requested
+    let is_stream = anthropic_req.stream == Some(true);
 
     // Convert Anthropic request to OpenAI format
     let openai_req = match protocol::anthropic_to_openai_request(
@@ -120,14 +123,27 @@ pub async fn proxy_handler(
             let status = resp.status();
             let elapsed = start.elapsed();
             tracing::info!(
-                "method={} path={} forward_path={} status={} elapsed={:?}",
+                "method={} path={} forward_path={} status={} elapsed={:?} stream={}",
                 method,
                 path,
                 forward_path,
                 status.as_u16(),
-                elapsed
+                elapsed,
+                is_stream,
             );
 
+            // Streaming path: convert OpenAI SSE to Anthropic SSE
+            if is_stream && status.is_success() {
+                let stream =
+                    crate::streaming::create_anthropic_stream(resp, original_model);
+                let sse = Sse::new(stream).keep_alive(
+                    axum::response::sse::KeepAlive::new()
+                        .interval(Duration::from_secs(30)),
+                );
+                return sse.into_response();
+            }
+
+            // Non-streaming path: read full body and convert
             let body_bytes = resp.bytes().await.unwrap_or_default();
             let body_str = String::from_utf8_lossy(&body_bytes);
 
