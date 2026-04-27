@@ -2,6 +2,7 @@ mod config;
 mod protocol;
 mod proxy;
 mod server;
+mod streaming;
 mod types;
 
 use clap::Parser;
