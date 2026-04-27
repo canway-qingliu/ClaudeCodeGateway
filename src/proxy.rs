@@ -82,16 +82,33 @@ pub async fn proxy_handler(
         }
         Err(e) => {
             let elapsed = start.elapsed();
-            tracing::error!(
-                "method={} path={} error={} elapsed={:?}",
-                method,
-                path,
-                e,
-                elapsed
-            );
+            if e.is_timeout() {
+                tracing::error!(
+                    "method={} path={} error=timeout elapsed={:?}",
+                    method,
+                    path,
+                    elapsed
+                );
+            } else if e.is_connect() {
+                tracing::error!(
+                    "method={} path={} error=connection_failed ({}) elapsed={:?}",
+                    method,
+                    path,
+                    e,
+                    elapsed
+                );
+            } else {
+                tracing::error!(
+                    "method={} path={} error={} elapsed={:?}",
+                    method,
+                    path,
+                    e,
+                    elapsed
+                );
+            }
             (
                 StatusCode::BAD_GATEWAY,
-                Body::from(r#"{"error":"backend unreachable"}"#),
+                Body::from(format!(r#"{{"error":"backend unreachable: {e}"}}"#)),
             )
                 .into_response()
         }

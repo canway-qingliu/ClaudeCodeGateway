@@ -39,7 +39,11 @@ async fn main() {
 
     let state = Arc::new(AppState {
         config: config.clone(),
-        http_client: reqwest::Client::new(),
+        http_client: reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(300))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("Failed to build HTTP client"),
     });
 
     let app = server::create_app(state);
