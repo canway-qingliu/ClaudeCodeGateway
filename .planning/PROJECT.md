@@ -12,14 +12,13 @@ Claude Code 能透明地通过此代理调用 OpenAI 兼容的后端服务，所
 
 ### Validated
 
-(None yet — ship to validate)
+- [x] 支持 SSE 流式响应（Anthropic stream 格式 ↔ OpenAI stream 格式） — Validated in Phase 3: Streaming & Tool Use
+- [x] 支持 Tool Use / 函数调用的双向协议转换 — Validated in Phase 3: Streaming & Tool Use
 
 ### Active
 
 - [ ] 代理接收 Anthropic Messages API 格式的请求并正确转换为 OpenAI Chat Completions 格式
-- [ ] 支持 SSE 流式响应（Anthropic stream 格式 ↔ OpenAI stream 格式）
 - [ ] 支持 Tool Use / 函数调用的双向协议转换
-- [ ] 支持多轮对话上下文的协议转换（Anthropic message 格式 ↔ OpenAI message 格式）
 - [ ] 支持多模态输入（图片等）的协议转换
 - [ ] 支持配置化模型名称映射（如 claude-sonnet-4-6 → gpt-4o）
 - [ ] 支持透传认证（Claude Code 发送的 key 直接透传给后端）
@@ -78,4 +77,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-04-27 after initialization*
+*Last updated: 2026-04-27 after Phase 3 completion*
