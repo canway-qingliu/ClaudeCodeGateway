@@ -12,7 +12,7 @@ Build a Rust proxy that makes Claude Code believe it is talking to an Anthropic 
 
 - [x] **Phase 1: Foundation** - Server runs, accepts connections, reads config, proxies requests
 - [x] **Phase 2: Core Protocol** - Non-streaming message conversion works end-to-end
-- [ ] **Phase 3: Streaming & Tool Use** - SSE streaming and tool calling work correctly
+- [x] **Phase 3: Streaming & Tool Use** - SSE streaming and tool calling work correctly
 - [ ] **Phase 4: Multimodal & Deployment** - Images work, Docker deployment ready
 
 ## Phase Details
@@ -58,12 +58,12 @@ Plans:
   3. Claude Code sends a tool definition and the backend receives a valid OpenAI function definition
   4. The backend's tool call response reaches Claude Code as a valid Anthropic tool_use content block
   5. Multiple parallel tool calls in a single response all convert correctly to Anthropic format
-**Plans**: TBD
+**Plans**: 3 plans
 
 Plans:
-- [ ] 03-01: TBD
-- [ ] 03-02: TBD
-- [ ] 03-03: TBD
+- [x] 03-01-PLAN.md -- Tool use types + conversion (types.rs, protocol.rs, Cargo.toml)
+- [x] 03-02-PLAN.md -- SSE streaming state machine + proxy integration
+- [x] 03-03-PLAN.md -- Streaming tool calls + integration tests
 
 ### Phase 4: Multimodal & Deployment
 **Goal**: The proxy handles image content and is ready for production deployment via Docker
@@ -99,5 +99,5 @@ Phases execute in numeric order: 1 -> 2 -> 3 -> 4
 |-------|----------------|--------|-----------|
 | 1. Foundation | 2/2 | Complete | 2026-04-27 |
 | 2. Core Protocol | 2/2 | Complete | 2026-04-27 |
-| 3. Streaming & Tool Use | 0/? | Not started | - |
+| 3. Streaming & Tool Use | 3/3 | Complete | 2026-04-27 |
 | 4. Multimodal & Deployment | 0/? | Not started | - |
