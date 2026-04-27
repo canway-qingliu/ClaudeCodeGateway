@@ -119,6 +119,80 @@ pub fn invalid_request_error(msg: &str) -> AnthropicErrorResponse {
     }
 }
 
+/// Convert an OpenAI Chat Completions response to an Anthropic Messages API response.
+///
+/// Maps finish_reason to stop_reason, converts content format, maps usage metrics,
+/// and generates a synthetic Anthropic-format message ID.
+pub fn openai_to_anthropic_response(
+    openai: &OpenAIResponse,
+    request_model: &str,
+) -> AnthropicResponse {
+    // Extract first choice; if empty choices, return response with empty content
+    let (content, stop_reason) = if let Some(choice) = openai.choices.first() {
+        let content = match &choice.message.content {
+            Some(text) if !text.is_empty() => {
+                vec![AnthropicContentBlock {
+                    r#type: "text".to_string(),
+                    text: Some(text.clone()),
+                }]
+            }
+            _ => vec![],
+        };
+        let stop_reason = map_stop_reason(choice.finish_reason.as_deref());
+        (content, stop_reason)
+    } else {
+        (vec![], Some("end_turn".to_string()))
+    };
+
+    // Map usage metrics
+    let usage = AnthropicUsage {
+        input_tokens: openai.usage.prompt_tokens,
+        output_tokens: openai.usage.completion_tokens,
+    };
+
+    // Generate synthetic Anthropic message ID
+    let id = format!("msg_{}", generate_message_id());
+
+    AnthropicResponse {
+        id,
+        r#type: "message".to_string(),
+        role: "assistant".to_string(),
+        content,
+        model: request_model.to_string(),
+        stop_reason,
+        stop_sequence: None,
+        usage,
+    }
+}
+
+/// Map OpenAI finish_reason to Anthropic stop_reason (per D-17).
+fn map_stop_reason(reason: Option<&str>) -> Option<String> {
+    match reason {
+        Some("stop") | None => Some("end_turn".to_string()),
+        Some("length") => Some("max_tokens".to_string()),
+        Some("tool_calls") => Some("tool_use".to_string()),
+        Some("content_filter") => {
+            tracing::warn!("content_filter finish_reason mapped to end_turn");
+            Some("end_turn".to_string())
+        }
+        Some(other) => {
+            tracing::warn!("unknown finish_reason: {}", other);
+            Some("end_turn".to_string())
+        }
+    }
+}
+
+/// Generate a unique message ID for Anthropic response format.
+fn generate_message_id() -> String {
+    format!(
+        "{:024x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
