@@ -1,10 +1,12 @@
-use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use reqwest::Client;
 use std::sync::Arc;
 use std::time::Instant;
+
+use crate::protocol;
+use crate::types::AnthropicRequest;
 
 pub struct AppState {
     pub config: crate::config::Config,
@@ -25,42 +27,91 @@ pub async fn proxy_handler(
         Ok(b) => b,
         Err(e) => {
             tracing::error!("Failed to read request body: {e}");
-            return (StatusCode::BAD_REQUEST, Body::from("Failed to read body")).into_response();
+            return protocol::anthropic_error_response(
+                &protocol::invalid_request_error("Failed to read request body"),
+                StatusCode::BAD_REQUEST,
+            );
         }
     };
 
-    // Apply model name mapping
-    let final_body = if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-        if let Some(model) = json.get("model").and_then(|m| m.as_str()) {
-            if let Some(mapped) = state.config.model_mapping.get(model) {
-                json["model"] = serde_json::Value::String(mapped.clone());
-            }
+    // Parse request as Anthropic format
+    let anthropic_req: AnthropicRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(req) => req,
+        Err(e) => {
+            tracing::warn!("Failed to parse Anthropic request: {e}");
+            return protocol::anthropic_error_response(
+                &protocol::invalid_request_error(&format!("Invalid request format: {e}")),
+                StatusCode::BAD_REQUEST,
+            );
         }
-        serde_json::to_vec(&json).unwrap_or_else(|_| body_bytes.to_vec())
-    } else {
-        body_bytes.to_vec()
     };
 
-    // Build forwarded URL
+    // Store original model name for response
+    let original_model = anthropic_req.model.clone();
+
+    // Convert Anthropic request to OpenAI format
+    let openai_req = match protocol::anthropic_to_openai_request(
+        anthropic_req,
+        &state.config.model_mapping,
+    ) {
+        Ok(req) => req,
+        Err(err) => {
+            return protocol::anthropic_error_response(&err, StatusCode::BAD_REQUEST);
+        }
+    };
+
+    // Serialize OpenAI request
+    let openai_body = serde_json::to_vec(&openai_req).unwrap();
+
+    // Build forwarded URL: rewrite /v1/messages -> /v1/chat/completions
     let backend_url = state.config.backend.url.trim_end_matches('/');
-    let forward_url = format!("{}{}", backend_url, parts.uri);
+    let forward_path = parts.uri.path().replace("/v1/messages", "/v1/chat/completions");
+    let forward_url = format!("{}{}", backend_url, forward_path);
 
-    // Forward headers
+    // Transform headers: remove Anthropic-specific, add Authorization Bearer
     let mut headers = reqwest::header::HeaderMap::new();
+    let mut api_key: Option<String> = None;
+
     for (name, value) in parts.headers.iter() {
-        if name == "host" {
+        let name_str = name.as_str();
+        // Skip hop-by-hop and Anthropic-specific headers
+        if name_str == "host"
+            || name_str == "anthropic-version"
+            || name_str == "x-api-key"
+        {
+            // Capture x-api-key value for Bearer token conversion
+            if name_str == "x-api-key" {
+                if let Ok(v) = value.to_str() {
+                    api_key = Some(v.to_string());
+                }
+            }
             continue;
         }
-        if let Ok(k) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()) {
+        if let Ok(k) = reqwest::header::HeaderName::from_bytes(name_str.as_bytes()) {
             headers.insert(k, value.clone());
         }
     }
+
+    // Set Authorization header from captured x-api-key
+    if let Some(key) = api_key {
+        if let Ok(auth_value) =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key))
+        {
+            headers.insert(reqwest::header::AUTHORIZATION, auth_value);
+        }
+    }
+
+    // Ensure content-type is set
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
 
     let result = state
         .http_client
         .request(method.clone(), &forward_url)
         .headers(headers)
-        .body(final_body)
+        .body(openai_body)
         .send()
         .await;
 
@@ -69,16 +120,52 @@ pub async fn proxy_handler(
             let status = resp.status();
             let elapsed = start.elapsed();
             tracing::info!(
-                "method={} path={} status={} elapsed={:?}",
+                "method={} path={} forward_path={} status={} elapsed={:?}",
                 method,
                 path,
+                forward_path,
                 status.as_u16(),
                 elapsed
             );
 
-            let status_code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let body = resp.bytes().await.unwrap_or_default();
-            (status_code, Body::from(body.to_vec())).into_response()
+            let body_bytes = resp.bytes().await.unwrap_or_default();
+            let body_str = String::from_utf8_lossy(&body_bytes);
+
+            if status.is_success() {
+                // Parse OpenAI response and convert to Anthropic format
+                match serde_json::from_str::<crate::types::OpenAIResponse>(&body_str) {
+                    Ok(openai_resp) => {
+                        let anthropic_resp =
+                            protocol::openai_to_anthropic_response(&openai_resp, &original_model);
+                        let response_body = serde_json::to_string(&anthropic_resp)
+                            .unwrap_or_else(|e| {
+                                tracing::error!("Failed to serialize Anthropic response: {e}");
+                                r#"{"type":"error","error":{"type":"api_error","message":"Internal serialization error"}}"#.to_string()
+                            });
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            response_body,
+                        )
+                            .into_response()
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to parse OpenAI response: {e}");
+                        protocol::anthropic_error_response(
+                            &protocol::backend_unreachable_error(
+                                "Failed to parse backend response",
+                            ),
+                            StatusCode::BAD_GATEWAY,
+                        )
+                    }
+                }
+            } else {
+                // Non-200: convert error to Anthropic format
+                let status_code =
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                let error = protocol::openai_error_to_anthropic(status.as_u16(), &body_str);
+                protocol::anthropic_error_response(&error, status_code)
+            }
         }
         Err(e) => {
             let elapsed = start.elapsed();
@@ -106,11 +193,10 @@ pub async fn proxy_handler(
                     elapsed
                 );
             }
-            (
+            protocol::anthropic_error_response(
+                &protocol::backend_unreachable_error(&e.to_string()),
                 StatusCode::BAD_GATEWAY,
-                Body::from(format!(r#"{{"error":"backend unreachable: {e}"}}"#)),
             )
-                .into_response()
         }
     }
 }
