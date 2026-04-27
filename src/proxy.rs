@@ -112,7 +112,18 @@ pub async fn proxy_handler(
 
     for (name, value) in parts.headers.iter() {
         let name_str = name.as_str();
-        if name_str == "host" || name_str == "anthropic-version" || name_str == "x-api-key" {
+        if matches!(
+            name_str,
+            "host"
+                | "anthropic-version"
+                | "x-api-key"
+                | "content-length"
+                | "connection"
+                | "transfer-encoding"
+                | "te"
+                | "trailer"
+                | "upgrade"
+        ) {
             if name_str == "x-api-key" {
                 if let Ok(v) = value.to_str() {
                     api_key = Some(v.to_string());
