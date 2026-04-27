@@ -676,4 +676,181 @@ mod tests {
         let events = converter.process_chunk("this is not valid json");
         assert!(events.is_empty());
     }
+
+    // ── Streaming tool call tests (Plan 03-03, Task 2) ────────────────────────
+
+    #[test]
+    fn test_streaming_tool_call_single() {
+        let mut converter = StreamConverter::new("claude-sonnet-4-6".to_string());
+
+        // First chunk: tool call with id and name
+        let chunk1 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}"#;
+        let events1 = converter.process_chunk(chunk1);
+
+        // Should emit: content_block_start (tool_use)
+        assert_eq!(events1.len(), 1);
+        assert_eq!(events1[0].event_type, "content_block_start");
+        let start_data = events1[0].parse_data();
+        assert_eq!(start_data["content_block"]["type"], "tool_use");
+        assert_eq!(start_data["content_block"]["id"], "call_abc");
+        assert_eq!(start_data["content_block"]["name"], "get_weather");
+
+        // Argument fragments
+        let chunk2 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"lo"}}]},"finish_reason":null}]}"#;
+        let events2 = converter.process_chunk(chunk2);
+
+        assert_eq!(events2.len(), 1);
+        assert_eq!(events2[0].event_type, "content_block_delta");
+        let delta_data = events2[0].parse_data();
+        assert_eq!(delta_data["delta"]["type"], "input_json_delta");
+        assert_eq!(delta_data["delta"]["partial_json"], "{\"lo");
+
+        // More arguments
+        let chunk3 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"cation\": \"SF\"}"}}]},"finish_reason":null}]}"#;
+        let events3 = converter.process_chunk(chunk3);
+
+        assert_eq!(events3.len(), 1);
+        assert_eq!(events3[0].event_type, "content_block_delta");
+        let delta_data3 = events3[0].parse_data();
+        assert_eq!(delta_data3["delta"]["type"], "input_json_delta");
+        assert_eq!(delta_data3["delta"]["partial_json"], "cation\": \"SF\"}");
+
+        // Done events
+        let done_events = converter.done_events(Some("tool_calls"));
+        // content_block_stop + message_delta + message_stop
+        assert_eq!(done_events.len(), 3);
+        assert_eq!(done_events[0].event_type, "content_block_stop");
+        assert_eq!(done_events[1].event_type, "message_delta");
+        assert_eq!(done_events[2].event_type, "message_stop");
+
+        let msg_delta = done_events[1].parse_data();
+        assert_eq!(msg_delta["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn test_streaming_tool_call_accumulation() {
+        let mut converter = StreamConverter::new("claude-sonnet-4-6".to_string());
+
+        // First chunk with id and name
+        let chunk1 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_123","type":"function","function":{"name":"search","arguments":""}}]},"finish_reason":null}]}"#;
+        let events1 = converter.process_chunk(chunk1);
+        assert_eq!(events1.len(), 1); // content_block_start only (empty arguments)
+
+        // Argument fragment 1
+        let chunk2 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":"}}]},"finish_reason":null}]}"#;
+        let events2 = converter.process_chunk(chunk2);
+        assert_eq!(events2.len(), 1);
+        let d2 = events2[0].parse_data();
+        assert_eq!(d2["delta"]["partial_json"], "{\"q\":");
+
+        // Argument fragment 2
+        let chunk3 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"hello\"}"}}]},"finish_reason":null}]}"#;
+        let events3 = converter.process_chunk(chunk3);
+        assert_eq!(events3.len(), 1);
+        let d3 = events3[0].parse_data();
+        assert_eq!(d3["delta"]["partial_json"], "\"hello\"}");
+    }
+
+    #[test]
+    fn test_streaming_parallel_tool_calls() {
+        let mut converter = StreamConverter::new("claude-sonnet-4-6".to_string());
+
+        // First tool call (index 0)
+        let chunk1 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_001","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}"#;
+        let events1 = converter.process_chunk(chunk1);
+        assert_eq!(events1.len(), 1);
+        assert_eq!(events1[0].event_type, "content_block_start");
+        let d1 = events1[0].parse_data();
+        assert_eq!(d1["index"], 0);
+        assert_eq!(d1["content_block"]["name"], "get_weather");
+
+        // Arguments for tool 0
+        let chunk2 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"loc\":\"SF\"}"}}]},"finish_reason":null}]}"#;
+        let events2 = converter.process_chunk(chunk2);
+        assert_eq!(events2.len(), 1);
+        assert_eq!(events2[0].event_type, "content_block_delta");
+
+        // Second tool call (index 1) — should close tool 0's block first
+        let chunk3 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_002","type":"function","function":{"name":"get_time","arguments":""}}]},"finish_reason":null}]}"#;
+        let events3 = converter.process_chunk(chunk3);
+        // Should emit: content_block_stop (for tool 0) + content_block_start (for tool 1)
+        assert_eq!(events3.len(), 2);
+        assert_eq!(events3[0].event_type, "content_block_stop");
+        let stop_data = events3[0].parse_data();
+        assert_eq!(stop_data["index"], 0);
+
+        assert_eq!(events3[1].event_type, "content_block_start");
+        let start_data = events3[1].parse_data();
+        assert_eq!(start_data["index"], 1);
+        assert_eq!(start_data["content_block"]["name"], "get_time");
+
+        // Arguments for tool 1
+        let chunk4 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"tz\":\"PST\"}"}}]},"finish_reason":null}]}"#;
+        let events4 = converter.process_chunk(chunk4);
+        assert_eq!(events4.len(), 1);
+        let d4 = events4[0].parse_data();
+        assert_eq!(d4["index"], 1);
+        assert_eq!(d4["delta"]["type"], "input_json_delta");
+    }
+
+    #[test]
+    fn test_streaming_text_then_tool_call() {
+        let mut converter = StreamConverter::new("claude-sonnet-4-6".to_string());
+
+        // Text delta
+        let chunk1 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"Let me check."},"finish_reason":null}]}"#;
+        let events1 = converter.process_chunk(chunk1);
+        assert_eq!(events1.len(), 2); // content_block_start + delta
+        assert_eq!(events1[0].event_type, "content_block_start");
+        assert_eq!(events1[1].event_type, "content_block_delta");
+
+        // Now a tool_call arrives — text block should be closed
+        let chunk2 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"search","arguments":""}}]},"finish_reason":null}]}"#;
+        let events2 = converter.process_chunk(chunk2);
+
+        // Should emit: content_block_stop (text) + content_block_start (tool_use)
+        assert_eq!(events2.len(), 2);
+        assert_eq!(events2[0].event_type, "content_block_stop");
+        let stop_data = events2[0].parse_data();
+        assert_eq!(stop_data["index"], 0); // text was block 0
+
+        assert_eq!(events2[1].event_type, "content_block_start");
+        let start_data = events2[1].parse_data();
+        assert_eq!(start_data["index"], 1); // tool_use is block 1
+        assert_eq!(start_data["content_block"]["type"], "tool_use");
+    }
+
+    #[test]
+    fn test_streaming_tool_call_finish_reason() {
+        let mut converter = StreamConverter::new("claude-sonnet-4-6".to_string());
+
+        // Tool call
+        let chunk1 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"test_fn","arguments":"{}"}}]},"finish_reason":null}]}"#;
+        converter.process_chunk(chunk1);
+
+        // done_events with tool_calls finish_reason
+        let done_events = converter.done_events(Some("tool_calls"));
+        assert!(done_events.len() >= 2);
+
+        // Find message_delta event
+        let msg_delta_event = done_events.iter().find(|e| e.event_type == "message_delta").unwrap();
+        let delta_data = msg_delta_event.parse_data();
+        assert_eq!(delta_data["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn test_streaming_tool_call_empty_arguments() {
+        let mut converter = StreamConverter::new("claude-sonnet-4-6".to_string());
+
+        // Tool call with empty arguments string
+        let chunk1 = r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_empty","type":"function","function":{"name":"no_args","arguments":""}}]},"finish_reason":null}]}"#;
+        let events1 = converter.process_chunk(chunk1);
+
+        // Should emit content_block_start only (empty arguments produce no delta)
+        assert_eq!(events1.len(), 1);
+        assert_eq!(events1[0].event_type, "content_block_start");
+        let start_data = events1[0].parse_data();
+        assert_eq!(start_data["content_block"]["type"], "tool_use");
+        assert_eq!(start_data["content_block"]["name"], "no_args");
+    }
 }
