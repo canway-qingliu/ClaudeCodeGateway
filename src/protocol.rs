@@ -33,6 +33,8 @@ pub fn anthropic_to_openai_request(
         messages.push(OpenAIMessage {
             role: "system".to_string(),
             content: Some(system_text),
+            tool_calls: None,
+            tool_call_id: None,
         });
     }
 
@@ -42,6 +44,8 @@ pub fn anthropic_to_openai_request(
         messages.push(OpenAIMessage {
             role: msg.role.clone(),
             content: Some(content),
+            tool_calls: None,
+            tool_call_id: None,
         });
     }
 
@@ -57,6 +61,9 @@ pub fn anthropic_to_openai_request(
         temperature: anthropic_req.temperature,
         top_p: anthropic_req.top_p,
         stop,
+        stream: anthropic_req.stream,
+        tools: None,
+        tool_choice: None,
     })
 }
 
@@ -135,6 +142,11 @@ pub fn openai_to_anthropic_response(
                 vec![AnthropicContentBlock {
                     r#type: "text".to_string(),
                     text: Some(text.clone()),
+                    id: None,
+                    name: None,
+                    input: None,
+                    tool_use_id: None,
+                    content: None,
                 }]
             }
             _ => vec![],
@@ -272,6 +284,8 @@ mod tests {
             stop_sequences: None,
             stream: None,
             metadata: None,
+            tools: None,
+            tool_choice: None,
         }
     }
 
@@ -297,10 +311,20 @@ mod tests {
                     AnthropicContentBlock {
                         r#type: "text".to_string(),
                         text: Some("Hello".to_string()),
+                        id: None,
+                        name: None,
+                        input: None,
+                        tool_use_id: None,
+                        content: None,
                     },
                     AnthropicContentBlock {
                         r#type: "text".to_string(),
                         text: Some(" World".to_string()),
+                        id: None,
+                        name: None,
+                        input: None,
+                        tool_use_id: None,
+                        content: None,
                     },
                 ]),
             }],
@@ -445,10 +469,20 @@ mod tests {
                     AnthropicContentBlock {
                         r#type: "image".to_string(),
                         text: None,
+                        id: None,
+                        name: None,
+                        input: None,
+                        tool_use_id: None,
+                        content: None,
                     },
                     AnthropicContentBlock {
                         r#type: "text".to_string(),
                         text: Some("Hello".to_string()),
+                        id: None,
+                        name: None,
+                        input: None,
+                        tool_use_id: None,
+                        content: None,
                     },
                 ]),
             }],
@@ -518,6 +552,7 @@ mod tests {
                 message: OpenAIResponseMessage {
                     role: "assistant".to_string(),
                     content: Some("Hello!".to_string()),
+                    tool_calls: None,
                 },
                 finish_reason: Some("stop".to_string()),
             }],
@@ -551,6 +586,7 @@ mod tests {
                 message: OpenAIResponseMessage {
                     role: "assistant".to_string(),
                     content: None,
+                    tool_calls: None,
                 },
                 finish_reason: Some("stop".to_string()),
             }],

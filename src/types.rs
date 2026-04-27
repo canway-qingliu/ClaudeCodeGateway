@@ -22,6 +22,10 @@ pub struct AnthropicRequest {
     pub stream: Option<bool>,
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tools: Option<Vec<AnthropicTool>>,
+    #[serde(default)]
+    pub tool_choice: Option<AnthropicToolChoice>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -41,8 +45,18 @@ pub enum AnthropicContent {
 pub struct AnthropicContentBlock {
     #[serde(rename = "type")]
     pub r#type: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -73,12 +87,23 @@ pub struct OpenAIRequest {
     pub top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<StopSequences>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<OpenAITool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<OpenAIToolChoice>,
 }
 
 #[derive(Serialize, Clone, Debug)]
 pub struct OpenAIMessage {
     pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<OpenAIToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -86,6 +111,68 @@ pub struct OpenAIMessage {
 pub enum StopSequences {
     Single(String),
     Multiple(Vec<String>),
+}
+
+// ── Tool Definition Types ────────────────────────────────────────────────────
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct AnthropicTool {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: serde_json::Value,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct OpenAITool {
+    pub r#type: String,
+    pub function: OpenAIFunction,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct OpenAIFunction {
+    pub name: String,
+    pub description: Option<String>,
+    pub parameters: serde_json::Value,
+}
+
+// ── Tool Choice Types ────────────────────────────────────────────────────────
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(tag = "type")]
+pub enum AnthropicToolChoice {
+    Auto,
+    Any,
+    Tool { name: String },
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum OpenAIToolChoice {
+    String(String),
+    Object {
+        r#type: String,
+        function: OpenAIToolChoiceFunction,
+    },
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct OpenAIToolChoiceFunction {
+    pub name: String,
+}
+
+// ── OpenAI Tool Calls Types ──────────────────────────────────────────────────
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct OpenAIToolCall {
+    pub id: String,
+    pub r#type: String,
+    pub function: OpenAIFunctionCall,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct OpenAIFunctionCall {
+    pub name: String,
+    pub arguments: String,
 }
 
 // ── OpenAI Response Types ────────────────────────────────────────────────────
@@ -111,6 +198,8 @@ pub struct OpenAIChoice {
 pub struct OpenAIResponseMessage {
     pub role: String,
     pub content: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<OpenAIToolCall>>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
