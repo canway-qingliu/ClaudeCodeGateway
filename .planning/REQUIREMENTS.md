@@ -7,7 +7,7 @@
 
 ### Protocol Conversion
 
-- [ ] **PROT-01**: Proxy 接收 Anthropic Messages API 格式的请求并正确转换为 OpenAI Chat Completions 格式
+- [x] **PROT-01**: Proxy 接收 Anthropic Messages API 格式的请求并正确转换为 OpenAI Chat Completions 格式
 - [ ] **PROT-02**: Proxy 将 OpenAI Chat Completions 响应正确转换为 Anthropic Messages API 格式返回给客户端
 - [ ] **PROT-03**: Proxy 支持 SSE 流式响应的双向转换（Anthropic typed events ↔ OpenAI data chunks）
 - [ ] **PROT-04**: Proxy 正确处理流式响应的结束信号（OpenAI `data: [DONE]` → Anthropic `message_stop` event）
@@ -21,9 +21,9 @@
 
 ### Content Conversion
 
-- [ ] **CONT-01**: Proxy 正确转换文本消息（Anthropic content blocks ↔ OpenAI content string）
-- [ ] **CONT-02**: Proxy 正确转换 system 消息（Anthropic 独立 system 字段 ↔ OpenAI system role message）
-- [ ] **CONT-03**: Proxy 正确转换多轮对话上下文（消息角色和内容格式的双向映射）
+- [x] **CONT-01**: Proxy 正确转换文本消息（Anthropic content blocks ↔ OpenAI content string）
+- [x] **CONT-02**: Proxy 正确转换 system 消息（Anthropic 独立 system 字段 ↔ OpenAI system role message）
+- [x] **CONT-03**: Proxy 正确转换多轮对话上下文（消息角色和内容格式的双向映射）
 - [ ] **CONT-04**: Proxy 正确转换图片内容（Anthropic image source block ↔ OpenAI image_url format）
 
 ### Infrastructure
@@ -63,7 +63,7 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| PROT-01 | Phase 2 | Pending |
+| PROT-01 | Phase 2 | Complete (02-01) |
 | PROT-02 | Phase 2 | Pending |
 | PROT-03 | Phase 3 | Pending |
 | PROT-04 | Phase 3 | Pending |
@@ -71,9 +71,9 @@
 | TOOL-02 | Phase 3 | Pending |
 | TOOL-03 | Phase 3 | Pending |
 | TOOL-04 | Phase 3 | Pending |
-| CONT-01 | Phase 2 | Pending |
-| CONT-02 | Phase 2 | Pending |
-| CONT-03 | Phase 2 | Pending |
+| CONT-01 | Phase 2 | Complete (02-01) |
+| CONT-02 | Phase 2 | Complete (02-01) |
+| CONT-03 | Phase 2 | Complete (02-01) |
 | CONT-04 | Phase 4 | Pending |
 | CONF-01 | Phase 1 | Pending |
 | CONF-02 | Phase 1 | Pending |

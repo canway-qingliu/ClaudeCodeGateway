@@ -45,7 +45,7 @@ Plans:
 **Plans**: TBD
 
 Plans:
-- [ ] 02-01: TBD
+- [x] 02-01-PLAN.md -- Type definitions + request conversion (types.rs, protocol.rs)
 - [ ] 02-02: TBD
 
 ### Phase 3: Streaming & Tool Use
@@ -98,6 +98,6 @@ Phases execute in numeric order: 1 -> 2 -> 3 -> 4
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Foundation | 2/2 | Complete | 2026-04-27 |
-| 2. Core Protocol | 0/? | Not started | - |
+| 2. Core Protocol | 1/? | In progress | - |
 | 3. Streaming & Tool Use | 0/? | Not started | - |
 | 4. Multimodal & Deployment | 0/? | Not started | - |
