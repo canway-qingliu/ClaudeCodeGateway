@@ -44,14 +44,16 @@ async fn main() {
                 .timeout(std::time::Duration::from_secs(300))
                 .connect_timeout(std::time::Duration::from_secs(10));
 
-            // Auto-detect system proxy (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY)
-            if let Ok(proxy_url) = std::env::var("HTTPS_PROXY")
-                .or_else(|_| std::env::var("HTTPS_PROXY".to_lowercase()))
-                .or_else(|_| std::env::var("ALL_PROXY"))
-                .or_else(|_| std::env::var("HTTP_PROXY"))
-            {
-                if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-                    info!("Using proxy: {proxy_url}");
+            let proxy_url = config.proxy.url.clone().or_else(|| {
+                std::env::var("HTTPS_PROXY")
+                    .or_else(|_| std::env::var("ALL_PROXY"))
+                    .or_else(|_| std::env::var("HTTP_PROXY"))
+                    .ok()
+            });
+
+            if let Some(ref url) = proxy_url {
+                if let Ok(proxy) = reqwest::Proxy::all(url.as_str()) {
+                    info!("Using proxy: {url}");
                     builder = builder.proxy(proxy);
                 }
             }

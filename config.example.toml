@@ -8,6 +8,10 @@ url = "https://your-gateway.example.com"
 [logging]
 log_file = "logs/proxy.log"
 
+[proxy]
+# Set this if you need an HTTP proxy to reach the backend
+# url = "http://127.0.0.1:7897"
+
 [model_mapping]
 "claude-sonnet-4-6" = "gpt-4o"
 "claude-opus-4-7" = "gpt-4o"

@@ -17,6 +17,8 @@ pub struct Config {
     pub model_mapping: HashMap<String, String>,
     #[serde(default)]
     pub logging: LoggingConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -35,6 +37,11 @@ pub struct BackendConfig {
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct LoggingConfig {
     pub log_file: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct ProxyConfig {
+    pub url: Option<String>,
 }
 
 impl Config {
