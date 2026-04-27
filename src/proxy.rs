@@ -34,6 +34,14 @@ pub async fn proxy_handler(
         }
     };
 
+    // Return 400 for empty body (e.g. health checks or preflight requests)
+    if body_bytes.is_empty() {
+        return protocol::anthropic_error_response(
+            &protocol::invalid_request_error("Request body is empty"),
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
     // Parse request as Anthropic format
     let anthropic_req: AnthropicRequest = match serde_json::from_slice(&body_bytes) {
         Ok(req) => req,
@@ -65,6 +73,10 @@ pub async fn proxy_handler(
 
     // Serialize OpenAI request
     let openai_body = serde_json::to_vec(&openai_req).unwrap();
+    tracing::debug!(
+        "OpenAI request body: {}",
+        String::from_utf8_lossy(&openai_body)
+    );
 
     // Build forwarded URL: rewrite /v1/messages -> /v1/chat/completions
     let backend_url = state.config.backend.url.trim_end_matches('/');
@@ -131,6 +143,20 @@ pub async fn proxy_handler(
                 elapsed,
                 is_stream,
             );
+
+            // Log backend error body for debugging
+            if !status.is_success() {
+                let error_body = resp.bytes().await.unwrap_or_default();
+                let error_str = String::from_utf8_lossy(&error_body);
+                tracing::warn!(
+                    "Backend error response (status={}): {}",
+                    status.as_u16(),
+                    error_str
+                );
+                let status_code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                let error = protocol::openai_error_to_anthropic(status.as_u16(), &error_str);
+                return protocol::anthropic_error_response(&error, status_code);
+            }
 
             // Streaming path: convert OpenAI SSE to Anthropic SSE
             if is_stream && status.is_success() {

@@ -168,6 +168,7 @@ pub fn anthropic_to_openai_request(
     Ok(OpenAIRequest {
         model,
         messages,
+        max_tokens: anthropic_req.max_tokens,
         max_completion_tokens: anthropic_req.max_tokens,
         temperature: anthropic_req.temperature,
         top_p: anthropic_req.top_p,
@@ -1263,6 +1264,33 @@ mod tests {
         assert_eq!(result.messages[2].role, "tool");
         assert_eq!(result.messages[2].tool_call_id, Some("toolu_01A".to_string()));
         assert_eq!(result.messages[2].content, Some("15C sunny".to_string()));
+    }
+
+    #[test]
+    fn test_openai_request_serialization_format() {
+        // Verify the serialized JSON includes both max_tokens and max_completion_tokens
+        // for compatibility with third-party OpenAI gateways
+        let req = AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            max_tokens: Some(1024),
+            messages: vec![
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::String("Hello".to_string()),
+                },
+            ],
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let openai_req = anthropic_to_openai_request(req, &mapping).unwrap();
+        let json = serde_json::to_string(&openai_req).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        // Should include both fields for maximum compatibility
+        assert!(parsed.get("max_completion_tokens").is_some());
+        assert!(parsed.get("max_tokens").is_some());
+        assert_eq!(parsed["model"], "claude-sonnet-4-6");
+        assert!(parsed["messages"].is_array());
     }
 
     // ── Error conversion tests (Plan 02-02) ────────────────────────────────
