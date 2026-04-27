@@ -1,6 +1,8 @@
 mod config;
+mod protocol;
 mod proxy;
 mod server;
+mod types;
 
 use clap::Parser;
 use proxy::AppState;
