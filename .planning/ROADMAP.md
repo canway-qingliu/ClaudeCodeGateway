@@ -10,7 +10,7 @@ Build a Rust proxy that makes Claude Code believe it is talking to an Anthropic 
 - Integer phases (1, 2, 3): Planned milestone work
 - Decimal phases (2.1, 2.2): Urgent insertions (marked with INSERTED)
 
-- [ ] **Phase 1: Foundation** - Server runs, accepts connections, reads config, proxies requests
+- [x] **Phase 1: Foundation** - Server runs, accepts connections, reads config, proxies requests
 - [ ] **Phase 2: Core Protocol** - Non-streaming message conversion works end-to-end
 - [ ] **Phase 3: Streaming & Tool Use** - SSE streaming and tool calling work correctly
 - [ ] **Phase 4: Multimodal & Deployment** - Images work, Docker deployment ready
@@ -30,8 +30,8 @@ Build a Rust proxy that makes Claude Code believe it is talking to an Anthropic 
 **Plans**: 2 plans
 
 Plans:
-- [ ] 01-01-PLAN.md -- Project scaffold, config module, CLI args, TOML parsing with env var override
-- [ ] 01-02-PLAN.md -- HTTP server, pass-through proxy, model mapping, request logging, health check
+- [x] 01-01-PLAN.md -- Project scaffold, config module, CLI args, TOML parsing with env var override
+- [x] 01-02-PLAN.md -- HTTP server, pass-through proxy, model mapping, request logging, health check
 
 ### Phase 2: Core Protocol
 **Goal**: Claude Code can send a non-streaming Anthropic Messages API request and receive a correctly formatted Anthropic response, with all text and system message content properly converted
@@ -97,7 +97,7 @@ Phases execute in numeric order: 1 -> 2 -> 3 -> 4
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Foundation | 0/? | Not started | - |
+| 1. Foundation | 2/2 | Complete | 2026-04-27 |
 | 2. Core Protocol | 0/? | Not started | - |
 | 3. Streaming & Tool Use | 0/? | Not started | - |
 | 4. Multimodal & Deployment | 0/? | Not started | - |
