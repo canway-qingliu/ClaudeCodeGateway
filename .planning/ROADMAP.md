@@ -46,7 +46,7 @@ Plans:
 
 Plans:
 - [x] 02-01-PLAN.md -- Type definitions + request conversion (types.rs, protocol.rs)
-- [ ] 02-02: TBD
+- [x] 02-02-PLAN.md -- Response conversion + error handling + proxy integration
 
 ### Phase 3: Streaming & Tool Use
 **Goal**: Claude Code's streaming responses and tool calls work transparently through the proxy, which are the two most critical features for real Claude Code usage
@@ -98,6 +98,6 @@ Phases execute in numeric order: 1 -> 2 -> 3 -> 4
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Foundation | 2/2 | Complete | 2026-04-27 |
-| 2. Core Protocol | 1/? | In progress | - |
+| 2. Core Protocol | 2/? | In progress | - |
 | 3. Streaming & Tool Use | 0/? | Not started | - |
 | 4. Multimodal & Deployment | 0/? | Not started | - |

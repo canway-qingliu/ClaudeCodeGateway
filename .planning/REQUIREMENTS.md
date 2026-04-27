@@ -8,7 +8,7 @@
 ### Protocol Conversion
 
 - [x] **PROT-01**: Proxy 接收 Anthropic Messages API 格式的请求并正确转换为 OpenAI Chat Completions 格式
-- [ ] **PROT-02**: Proxy 将 OpenAI Chat Completions 响应正确转换为 Anthropic Messages API 格式返回给客户端
+- [x] **PROT-02**: Proxy 将 OpenAI Chat Completions 响应正确转换为 Anthropic Messages API 格式返回给客户端
 - [ ] **PROT-03**: Proxy 支持 SSE 流式响应的双向转换（Anthropic typed events ↔ OpenAI data chunks）
 - [ ] **PROT-04**: Proxy 正确处理流式响应的结束信号（OpenAI `data: [DONE]` → Anthropic `message_stop` event）
 
@@ -31,7 +31,7 @@
 - [ ] **CONF-01**: Proxy 支持通过配置文件定义模型名称映射规则
 - [ ] **CONF-02**: Proxy 支持配置后端 OpenAI 兼容网关的 URL 和端口
 - [ ] **AUTH-01**: Proxy 透传客户端发送的 API Key 到后端（不做密钥转换）
-- [ ] **ERRO-01**: Proxy 将 OpenAI 格式的错误响应转换为 Anthropic 格式的错误响应
+- [x] **ERRO-01**: Proxy 将 OpenAI 格式的错误响应转换为 Anthropic 格式的错误响应
 - [ ] **LOGS-01**: Proxy 输出基本的请求日志（请求路径、状态码、耗时）
 - [ ] **DOCK-01**: Proxy 提供 Dockerfile 支持一键构建和部署
 - [ ] **DOCK-02**: Proxy 支持优雅关闭（处理完现有连接后退出）
@@ -64,7 +64,7 @@
 | Requirement | Phase | Status |
 |-------------|-------|--------|
 | PROT-01 | Phase 2 | Complete (02-01) |
-| PROT-02 | Phase 2 | Pending |
+| PROT-02 | Phase 2 | Complete (02-02) |
 | PROT-03 | Phase 3 | Pending |
 | PROT-04 | Phase 3 | Pending |
 | TOOL-01 | Phase 3 | Pending |
@@ -78,7 +78,7 @@
 | CONF-01 | Phase 1 | Pending |
 | CONF-02 | Phase 1 | Pending |
 | AUTH-01 | Phase 1 | Pending |
-| ERRO-01 | Phase 2 | Pending |
+| ERRO-01 | Phase 2 | Complete (02-02) |
 | LOGS-01 | Phase 1 | Pending |
 | DOCK-01 | Phase 4 | Pending |
 | DOCK-02 | Phase 4 | Pending |
