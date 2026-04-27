@@ -238,9 +238,12 @@ pub fn openai_to_anthropic_response(
 ) -> AnthropicResponse {
     // Extract first choice; if empty choices, return response with empty content
     let (content, stop_reason) = if let Some(choice) = openai.choices.first() {
-        let content = match &choice.message.content {
-            Some(text) if !text.is_empty() => {
-                vec![AnthropicContentBlock {
+        let mut content_blocks: Vec<AnthropicContentBlock> = Vec::new();
+
+        // Add text content block first if present (per D-14: text before tool_use)
+        if let Some(text) = &choice.message.content {
+            if !text.is_empty() {
+                content_blocks.push(AnthropicContentBlock {
                     r#type: "text".to_string(),
                     text: Some(text.clone()),
                     id: None,
@@ -248,12 +251,39 @@ pub fn openai_to_anthropic_response(
                     input: None,
                     tool_use_id: None,
                     content: None,
-                }]
+                });
             }
-            _ => vec![],
-        };
+        }
+
+        // Convert tool_calls to tool_use content blocks (per D-14, D-15, D-16)
+        if let Some(ref tool_calls) = choice.message.tool_calls {
+            for call in tool_calls {
+                // Parse arguments JSON string to Value (per D-15)
+                let input: serde_json::Value =
+                    serde_json::from_str(&call.function.arguments).unwrap_or_else(|e| {
+                        tracing::warn!(
+                            tool_call_id = %call.id,
+                            tool_name = %call.function.name,
+                            error = %e,
+                            "Failed to parse tool_call arguments as JSON, using empty object"
+                        );
+                        serde_json::Value::Object(serde_json::Map::new())
+                    });
+
+                content_blocks.push(AnthropicContentBlock {
+                    r#type: "tool_use".to_string(),
+                    text: None,
+                    id: Some(call.id.clone()),
+                    name: Some(call.function.name.clone()),
+                    input: Some(input),
+                    tool_use_id: None,
+                    content: None,
+                });
+            }
+        }
+
         let stop_reason = map_stop_reason(choice.finish_reason.as_deref());
-        (content, stop_reason)
+        (content_blocks, stop_reason)
     } else {
         (vec![], Some("end_turn".to_string()))
     };
