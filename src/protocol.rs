@@ -1,4 +1,5 @@
 use crate::types::*;
+use axum::response::IntoResponse;
 use std::collections::HashMap;
 
 /// Convert an Anthropic Messages API request to an OpenAI Chat Completions request.
@@ -191,6 +192,65 @@ fn generate_message_id() -> String {
             .unwrap()
             .as_nanos()
     )
+}
+
+/// Convert an OpenAI error response body to an Anthropic error response.
+///
+/// Maps HTTP status codes to Anthropic error types per D-14.
+/// Handles both parseable OpenAI error JSON and malformed bodies.
+pub fn openai_error_to_anthropic(status: u16, openai_body: &str) -> AnthropicErrorResponse {
+    // Try to extract the error message from OpenAI format
+    let message = if let Ok(openai_err) = serde_json::from_str::<OpenAIErrorResponse>(openai_body) {
+        openai_err.error.message
+    } else {
+        "Backend returned an error".to_string()
+    };
+
+    // Map HTTP status to Anthropic error type
+    let error_type = match status {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        500..=599 => "api_error",
+        _ => "api_error",
+    };
+
+    AnthropicErrorResponse {
+        r#type: "error".to_string(),
+        error: AnthropicErrorDetail {
+            r#type: error_type.to_string(),
+            message,
+        },
+    }
+}
+
+/// Create an Anthropic api_error for backend unreachable scenarios (per D-16).
+pub fn backend_unreachable_error(msg: &str) -> AnthropicErrorResponse {
+    AnthropicErrorResponse {
+        r#type: "error".to_string(),
+        error: AnthropicErrorDetail {
+            r#type: "api_error".to_string(),
+            message: msg.to_string(),
+        },
+    }
+}
+
+/// Serialize an Anthropic error into an Axum response with the given HTTP status code.
+pub fn anthropic_error_response(
+    error: &AnthropicErrorResponse,
+    status: axum::http::StatusCode,
+) -> axum::response::Response {
+    let body = serde_json::to_string(error).unwrap_or_else(|_| {
+        r#"{"type":"error","error":{"type":"api_error","message":"Internal serialization error"}}"#.to_string()
+    });
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 #[cfg(test)]
