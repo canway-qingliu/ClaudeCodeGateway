@@ -87,6 +87,20 @@ struct MessageStopEvent {
     event_type: String,
 }
 
+#[derive(Serialize)]
+struct StreamErrorEvent {
+    #[serde(rename = "type")]
+    event_type: String,
+    error: StreamErrorDetail,
+}
+
+#[derive(Serialize)]
+struct StreamErrorDetail {
+    #[serde(rename = "type")]
+    error_type: String,
+    message: String,
+}
+
 // ── OpenAI Stream Chunk Deserialization Types ──────────────────────────────────
 
 #[derive(serde::Deserialize)]
@@ -150,6 +164,29 @@ fn sse_data_to_event(sse: SseEventData) -> Event {
 
 fn make_sse_event(event_type: &str, data: &impl Serialize) -> Event {
     sse_data_to_event(make_sse_data(event_type, data))
+}
+
+fn make_error_event(message: String) -> Event {
+    make_sse_event(
+        "error",
+        &StreamErrorEvent {
+            event_type: "error".to_string(),
+            error: StreamErrorDetail {
+                error_type: "api_error".to_string(),
+                message,
+            },
+        },
+    )
+}
+
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut current = error.source();
+    while let Some(source) = current {
+        parts.push(source.to_string());
+        current = source.source();
+    }
+    parts.join(": ")
 }
 
 // ── Stream Converter State Machine ────────────────────────────────────────────
@@ -519,6 +556,151 @@ pub fn create_anthropic_stream(
         }
 
         // Stream ended without [DONE] — emit closing events anyway
+        if !converter.is_done() {
+            tracing::warn!(
+                "[req:{request_id}] Stream ended without [DONE] after {chunk_count} chunks, emitting closing events"
+            );
+            let finish_reason = last_finish_reason.as_deref();
+            for sse in converter.done_events(finish_reason) {
+                yield Ok(sse_data_to_event(sse));
+            }
+        }
+    }
+}
+
+pub fn create_anthropic_stream_from_request(
+    client: reqwest::Client,
+    method: reqwest::Method,
+    url: String,
+    headers: reqwest::header::HeaderMap,
+    body: Vec<u8>,
+    model: String,
+    request_id: String,
+) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
+    let mut converter = StreamConverter::new(model);
+
+    async_stream::stream! {
+        yield Ok(sse_data_to_event(converter.message_start_event()));
+
+        let stream_start = std::time::Instant::now();
+        let response = match client
+            .request(method, &url)
+            .headers(headers)
+            .body(body.clone())
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let error_detail = error_chain(&error);
+                let dump_path = format!("/tmp/gsd-req-{}-stream-send-error.json", request_id);
+                if std::fs::write(&dump_path, &body).is_ok() {
+                    tracing::warn!(
+                        "[req:{request_id}] Request body dumped to {dump_path} after stream send error ({} bytes)",
+                        body.len()
+                    );
+                }
+                tracing::error!(
+                    "[req:{request_id}] Stream backend request error after {:.0}ms: {}",
+                    stream_start.elapsed().as_secs_f64() * 1000.0,
+                    error_detail
+                );
+                yield Ok(make_error_event(error_detail));
+                return;
+            }
+        };
+
+        let status = response.status();
+        tracing::info!(
+            "[req:{request_id}] ← Backend stream: {} {} in {:.0}ms",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("Unknown"),
+            stream_start.elapsed().as_secs_f64() * 1000.0
+        );
+
+        if !status.is_success() {
+            let error_body = response.bytes().await.unwrap_or_default();
+            let error_str = String::from_utf8_lossy(&error_body);
+            tracing::warn!(
+                "[req:{request_id}] Backend stream error response (status={}):\n{}",
+                status.as_u16(),
+                error_str
+            );
+            yield Ok(make_error_event(format!(
+                "Backend returned {}: {}",
+                status.as_u16(),
+                error_str
+            )));
+            return;
+        }
+
+        let mut buffer = String::new();
+        let mut stream = response.bytes_stream();
+        let mut last_finish_reason: Option<String> = None;
+        let mut chunk_count: u32 = 0;
+
+        while let Some(chunk_result) = stream.next().await {
+            match chunk_result {
+                Ok(bytes) => {
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+                    loop {
+                        let sse_line;
+                        if let Some((raw_line, rest)) = buffer.split_once('\n') {
+                            sse_line = raw_line.trim_end_matches('\r').to_string();
+                            buffer = rest.to_string();
+                        } else {
+                            break;
+                        };
+
+                        if !sse_line.starts_with("data: ") {
+                            continue;
+                        }
+
+                        let data = &sse_line[6..];
+
+                        if data == "[DONE]" {
+                            let finish_reason = last_finish_reason.as_deref();
+                            for sse in converter.done_events(finish_reason) {
+                                yield Ok(sse_data_to_event(sse));
+                            }
+                            tracing::info!(
+                                "[req:{request_id}] ✓ Stream complete: {chunk_count} chunks in {:.0}ms (stop_reason={})",
+                                stream_start.elapsed().as_secs_f64() * 1000.0,
+                                finish_reason.unwrap_or("unknown")
+                            );
+                            return;
+                        }
+
+                        chunk_count += 1;
+
+                        if let Ok(parsed) = serde_json::from_str::<OpenAIStreamChunk>(data) {
+                            if let Some(choice) = parsed.choices.first() {
+                                if choice.finish_reason.is_some() {
+                                    last_finish_reason = choice.finish_reason.clone();
+                                }
+                            }
+                        }
+
+                        for sse in converter.process_chunk(data) {
+                            yield Ok(sse_data_to_event(sse));
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(
+                        "[req:{request_id}] Stream read error after {chunk_count} chunks: {}",
+                        error_chain(&error)
+                    );
+                    let finish_reason = last_finish_reason.as_deref();
+                    for sse in converter.done_events(finish_reason) {
+                        yield Ok(sse_data_to_event(sse));
+                    }
+                    return;
+                }
+            }
+        }
+
         if !converter.is_done() {
             tracing::warn!(
                 "[req:{request_id}] Stream ended without [DONE] after {chunk_count} chunks, emitting closing events"

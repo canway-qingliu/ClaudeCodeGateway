@@ -2,6 +2,10 @@ use crate::types::*;
 use axum::response::IntoResponse;
 use std::collections::HashMap;
 
+const MAX_TOOL_DESCRIPTION_CHARS: usize = 256;
+const MAX_SCHEMA_DESCRIPTION_CHARS: usize = 80;
+const MAX_OPENAI_MAX_TOKENS: u32 = 8192;
+
 /// Convert an Anthropic Messages API request to an OpenAI Chat Completions request.
 ///
 /// Applies model name mapping, extracts system prompts, converts content blocks
@@ -15,7 +19,9 @@ pub fn anthropic_to_openai_request(
         return Err(invalid_request_error("model is required"));
     }
     if anthropic_req.messages.is_empty() {
-        return Err(invalid_request_error("messages is required and must not be empty"));
+        return Err(invalid_request_error(
+            "messages is required and must not be empty",
+        ));
     }
 
     // Model mapping: use mapped value if found, pass through original if not
@@ -148,8 +154,11 @@ pub fn anthropic_to_openai_request(
                 r#type: "function".to_string(),
                 function: OpenAIFunction {
                     name: t.name,
-                    description: t.description,
-                    parameters: t.input_schema,
+                    description: t.description.map(|mut description| {
+                        truncate_string(&mut description, MAX_TOOL_DESCRIPTION_CHARS);
+                        description
+                    }),
+                    parameters: sanitize_tool_schema(t.input_schema),
                 },
             })
             .collect::<Vec<_>>()
@@ -168,7 +177,7 @@ pub fn anthropic_to_openai_request(
     Ok(OpenAIRequest {
         model,
         messages,
-        max_tokens: anthropic_req.max_tokens,
+        max_tokens: anthropic_req.max_tokens.map(|tokens| tokens.min(MAX_OPENAI_MAX_TOKENS)),
         temperature: anthropic_req.temperature,
         top_p: anthropic_req.top_p,
         stop,
@@ -255,6 +264,135 @@ fn extract_tool_result_content(block: &AnthropicContentBlock) -> String {
     }
 }
 
+fn sanitize_tool_schema(schema: serde_json::Value) -> serde_json::Value {
+    let mut schema = schema;
+    sanitize_schema_value(&mut schema);
+    if schema.is_object() {
+        schema
+    } else {
+        serde_json::json!({ "type": "object" })
+    }
+}
+
+fn sanitize_schema_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            fold_string_union(map, "anyOf");
+            fold_string_union(map, "oneOf");
+
+            if let Some(serde_json::Value::String(description)) = map.get_mut("description") {
+                truncate_string(description, MAX_SCHEMA_DESCRIPTION_CHARS);
+            }
+
+            if let Some(const_value) = map.remove("const") {
+                map.entry("enum".to_string())
+                    .or_insert_with(|| serde_json::Value::Array(vec![const_value]));
+            }
+
+            for key in [
+                "$schema",
+                "$id",
+                "$defs",
+                "$comment",
+                "$ref",
+                "definitions",
+                "additionalProperties",
+                "propertyNames",
+                "unevaluatedProperties",
+                "dependentSchemas",
+                "dependentRequired",
+                "patternProperties",
+                "if",
+                "then",
+                "else",
+                "not",
+                "allOf",
+                "contains",
+                "minContains",
+                "maxContains",
+                "format",
+                "pattern",
+                "minLength",
+                "maxLength",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "multipleOf",
+                "minItems",
+                "maxItems",
+                "uniqueItems",
+                "default",
+                "examples",
+                "deprecated",
+                "readOnly",
+                "writeOnly",
+            ] {
+                map.remove(key);
+            }
+
+            for child in map.values_mut() {
+                sanitize_schema_value(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sanitize_schema_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn truncate_string(value: &mut String, max_chars: usize) {
+    if value.chars().count() > max_chars {
+        *value = value.chars().take(max_chars).collect();
+    }
+}
+
+fn fold_string_union(map: &mut serde_json::Map<String, serde_json::Value>, key: &str) {
+    let Some(serde_json::Value::Array(options)) = map.remove(key) else {
+        return;
+    };
+
+    let mut enum_values = Vec::new();
+    for option in options {
+        let serde_json::Value::Object(option_map) = option else {
+            return;
+        };
+
+        if let Some(value) = option_map.get("const").and_then(|value| value.as_str()) {
+            let value = serde_json::Value::String(value.to_string());
+            if !enum_values.contains(&value) {
+                enum_values.push(value);
+            }
+            continue;
+        }
+
+        let Some(serde_json::Value::Array(values)) = option_map.get("enum") else {
+            return;
+        };
+
+        for value in values {
+            let Some(value) = value.as_str() else {
+                return;
+            };
+            let value = serde_json::Value::String(value.to_string());
+            if !enum_values.contains(&value) {
+                enum_values.push(value);
+            }
+        }
+    }
+
+    if !enum_values.is_empty() {
+        map.insert(
+            "type".to_string(),
+            serde_json::Value::String("string".to_string()),
+        );
+        map.insert("enum".to_string(), serde_json::Value::Array(enum_values));
+    }
+}
+
 /// Create a standard Anthropic invalid_request_error response.
 pub fn invalid_request_error(msg: &str) -> AnthropicErrorResponse {
     AnthropicErrorResponse {
@@ -297,8 +435,8 @@ pub fn openai_to_anthropic_response(
         if let Some(ref tool_calls) = choice.message.tool_calls {
             for call in tool_calls {
                 // Parse arguments JSON string to Value (per D-15)
-                let input: serde_json::Value =
-                    serde_json::from_str(&call.function.arguments).unwrap_or_else(|e| {
+                let input: serde_json::Value = serde_json::from_str(&call.function.arguments)
+                    .unwrap_or_else(|e| {
                         tracing::warn!(
                             tool_call_id = %call.id,
                             tool_name = %call.function.name,
@@ -509,7 +647,9 @@ mod tests {
     #[test]
     fn test_system_prompt_string() {
         let req = AnthropicRequest {
-            system: Some(AnthropicSystemContent::String("You are helpful".to_string())),
+            system: Some(AnthropicSystemContent::String(
+                "You are helpful".to_string(),
+            )),
             ..basic_request()
         };
         let mapping = HashMap::new();
@@ -517,7 +657,10 @@ mod tests {
 
         assert_eq!(result.messages.len(), 2);
         assert_eq!(result.messages[0].role, "system");
-        assert_eq!(result.messages[0].content, Some("You are helpful".to_string()));
+        assert_eq!(
+            result.messages[0].content,
+            Some("You are helpful".to_string())
+        );
         assert_eq!(result.messages[1].role, "user");
     }
 
@@ -582,10 +725,7 @@ mod tests {
     fn test_model_mapping() {
         let req = basic_request();
         let mut mapping = HashMap::new();
-        mapping.insert(
-            "claude-sonnet-4-20250514".to_string(),
-            "gpt-4o".to_string(),
-        );
+        mapping.insert("claude-sonnet-4-20250514".to_string(), "gpt-4o".to_string());
         let result = anthropic_to_openai_request(req, &mapping).unwrap();
 
         assert_eq!(result.model, "gpt-4o");
@@ -706,6 +846,18 @@ mod tests {
         let result = anthropic_to_openai_request(req, &mapping).unwrap();
 
         assert_eq!(result.max_tokens, Some(2048));
+    }
+
+    #[test]
+    fn test_max_tokens_capped_for_backend_compatibility() {
+        let req = AnthropicRequest {
+            max_tokens: Some(32000),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.max_tokens, Some(MAX_OPENAI_MAX_TOKENS));
     }
 
     // ── Response conversion tests (Plan 02-02) ─────────────────────────────
@@ -878,6 +1030,117 @@ mod tests {
     }
 
     #[test]
+    fn test_claude_code_tool_schema_sanitization() {
+        let req = AnthropicRequest {
+            tools: Some(vec![AnthropicTool {
+                name: "TaskUpdate".to_string(),
+                description: None,
+                input_schema: serde_json::json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "additionalProperties": false,
+                    "type": "object",
+                    "properties": {
+                        "metadata": {
+                            "type": "object",
+                            "description": "Arbitrary metadata to attach to the task",
+                            "additionalProperties": {},
+                            "propertyNames": { "type": "string" },
+                            "default": {}
+                        },
+                        "status": {
+                            "description": "New status for the task",
+                            "anyOf": [
+                                { "type": "string", "enum": ["pending", "in_progress", "completed"] },
+                                { "type": "string", "const": "deleted" }
+                            ]
+                        }
+                    },
+                    "required": ["status"]
+                }),
+            }]),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+        let tool = &result.tools.as_ref().unwrap()[0];
+        let params = &tool.function.parameters;
+
+        assert!(params.get("$schema").is_none());
+        assert!(params.get("additionalProperties").is_none());
+        assert!(tool.function.description.is_none());
+
+        let metadata = &params["properties"]["metadata"];
+        assert!(metadata.get("additionalProperties").is_none());
+        assert!(metadata.get("propertyNames").is_none());
+        assert!(metadata.get("default").is_none());
+
+        let status = &params["properties"]["status"];
+        assert!(status.get("anyOf").is_none());
+        assert_eq!(status["type"], "string");
+        assert_eq!(
+            status["enum"],
+            serde_json::json!(["pending", "in_progress", "completed", "deleted"])
+        );
+
+        let serialized = serde_json::to_value(tool).unwrap();
+        assert!(serialized["function"].get("description").is_none());
+    }
+
+    #[test]
+    fn test_tool_descriptions_are_truncated_for_backend_compatibility() {
+        let req = AnthropicRequest {
+            tools: Some(vec![AnthropicTool {
+                name: "Bash".to_string(),
+                description: Some("a".repeat(MAX_TOOL_DESCRIPTION_CHARS + 1)),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "b".repeat(MAX_SCHEMA_DESCRIPTION_CHARS + 1),
+                            "minLength": 1,
+                            "pattern": "^.+$"
+                        }
+                    },
+                    "required": ["command"]
+                }),
+            }]),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+        let tool = &result.tools.as_ref().unwrap()[0];
+        let command = &tool.function.parameters["properties"]["command"];
+
+        assert_eq!(
+            tool.function.description.as_ref().unwrap().chars().count(),
+            MAX_TOOL_DESCRIPTION_CHARS
+        );
+        assert_eq!(
+            command["description"].as_str().unwrap().chars().count(),
+            MAX_SCHEMA_DESCRIPTION_CHARS
+        );
+        assert!(command.get("minLength").is_none());
+        assert!(command.get("pattern").is_none());
+    }
+
+    #[test]
+    fn test_tool_choice_deserializes_anthropic_lowercase() {
+        let req: AnthropicRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tool_choice": {"type": "tool", "name": "Read"}
+        }))
+        .unwrap();
+
+        match req.tool_choice {
+            Some(AnthropicToolChoice::Tool { name }) => assert_eq!(name, "Read"),
+            _ => panic!("Expected AnthropicToolChoice::Tool"),
+        }
+    }
+
+    #[test]
     fn test_tool_choice_auto() {
         let req = AnthropicRequest {
             tool_choice: Some(AnthropicToolChoice::Auto),
@@ -959,7 +1222,10 @@ mod tests {
 
         assert_eq!(result.messages.len(), 1);
         assert_eq!(result.messages[0].role, "tool");
-        assert_eq!(result.messages[0].tool_call_id, Some("toolu_01A".to_string()));
+        assert_eq!(
+            result.messages[0].tool_call_id,
+            Some("toolu_01A".to_string())
+        );
         assert_eq!(result.messages[0].content, Some("15C".to_string()));
     }
 
@@ -998,10 +1264,16 @@ mod tests {
         assert_eq!(result.messages.len(), 2);
         // First: tool result
         assert_eq!(result.messages[0].role, "tool");
-        assert_eq!(result.messages[0].tool_call_id, Some("toolu_01A".to_string()));
+        assert_eq!(
+            result.messages[0].tool_call_id,
+            Some("toolu_01A".to_string())
+        );
         // Second: user text
         assert_eq!(result.messages[1].role, "user");
-        assert_eq!(result.messages[1].content, Some("Here is the result".to_string()));
+        assert_eq!(
+            result.messages[1].content,
+            Some("Here is the result".to_string())
+        );
     }
 
     #[test]
@@ -1031,7 +1303,10 @@ mod tests {
         assert_eq!(result.content[0].r#type, "tool_use");
         assert_eq!(result.content[0].id, Some("call_abc123".to_string()));
         assert_eq!(result.content[0].name, Some("get_weather".to_string()));
-        assert_eq!(result.content[0].input, Some(serde_json::json!({"location": "SF"})));
+        assert_eq!(
+            result.content[0].input,
+            Some(serde_json::json!({"location": "SF"}))
+        );
         assert_eq!(result.stop_reason, Some("tool_use".to_string()));
     }
 
@@ -1158,7 +1433,10 @@ mod tests {
         assert_eq!(result.content.len(), 2);
         // Text block first
         assert_eq!(result.content[0].r#type, "text");
-        assert_eq!(result.content[0].text, Some("Let me check the weather.".to_string()));
+        assert_eq!(
+            result.content[0].text,
+            Some("Let me check the weather.".to_string())
+        );
         // Then tool_use block
         assert_eq!(result.content[1].r#type, "tool_use");
         assert_eq!(result.content[1].name, Some("get_weather".to_string()));
@@ -1248,11 +1526,17 @@ mod tests {
 
         // Message 0: user text
         assert_eq!(result.messages[0].role, "user");
-        assert_eq!(result.messages[0].content, Some("What's the weather?".to_string()));
+        assert_eq!(
+            result.messages[0].content,
+            Some("What's the weather?".to_string())
+        );
 
         // Message 1: assistant with tool_calls
         assert_eq!(result.messages[1].role, "assistant");
-        assert_eq!(result.messages[1].content, Some("Let me check.".to_string()));
+        assert_eq!(
+            result.messages[1].content,
+            Some("Let me check.".to_string())
+        );
         let calls = result.messages[1].tool_calls.as_ref().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].id, "toolu_01A");
@@ -1261,7 +1545,10 @@ mod tests {
 
         // Message 2: tool result
         assert_eq!(result.messages[2].role, "tool");
-        assert_eq!(result.messages[2].tool_call_id, Some("toolu_01A".to_string()));
+        assert_eq!(
+            result.messages[2].tool_call_id,
+            Some("toolu_01A".to_string())
+        );
         assert_eq!(result.messages[2].content, Some("15C sunny".to_string()));
     }
 
@@ -1271,12 +1558,10 @@ mod tests {
         let req = AnthropicRequest {
             model: "claude-sonnet-4-6".to_string(),
             max_tokens: Some(1024),
-            messages: vec![
-                AnthropicMessage {
-                    role: "user".to_string(),
-                    content: AnthropicContent::String("Hello".to_string()),
-                },
-            ],
+            messages: vec![AnthropicMessage {
+                role: "user".to_string(),
+                content: AnthropicContent::String("Hello".to_string()),
+            }],
             ..basic_request()
         };
         let mapping = HashMap::new();

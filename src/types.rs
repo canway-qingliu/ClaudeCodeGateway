@@ -131,6 +131,7 @@ pub struct OpenAITool {
 #[derive(Serialize, Clone, Debug)]
 pub struct OpenAIFunction {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub parameters: serde_json::Value,
 }
@@ -139,6 +140,7 @@ pub struct OpenAIFunction {
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(tag = "type")]
+#[serde(rename_all = "snake_case")]
 pub enum AnthropicToolChoice {
     Auto,
     Any,

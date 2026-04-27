@@ -45,7 +45,8 @@ async fn main() {
         http_client: {
             let mut builder = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(300))
-                .connect_timeout(std::time::Duration::from_secs(10));
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .http1_only();
 
             let proxy_url = config.proxy.url.clone().or_else(|| {
                 std::env::var("HTTPS_PROXY")
@@ -79,8 +80,10 @@ async fn main() {
     info!("Proxy stopped");
 }
 
-fn init_logging(logging: &config::LoggingConfig) -> Option<tracing_appender::non_blocking::WorkerGuard> {
-    use tracing_subscriber::{fmt, EnvFilter, prelude::*};
+fn init_logging(
+    logging: &config::LoggingConfig,
+) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 

@@ -21,6 +21,16 @@ fn generate_request_id() -> String {
     format!("{:08x}", (nanos & 0xFFFFFFFF) as u32)
 }
 
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut current = error.source();
+    while let Some(source) = current {
+        parts.push(source.to_string());
+        current = source.source();
+    }
+    parts.join(": ")
+}
+
 pub async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
@@ -57,7 +67,10 @@ pub async fn proxy_handler(
         Ok(req) => req,
         Err(e) => {
             tracing::warn!("[req:{rid}] Failed to parse Anthropic request: {e}");
-            tracing::debug!("[req:{rid}] Raw body: {}", String::from_utf8_lossy(&body_bytes));
+            tracing::debug!(
+                "[req:{rid}] Raw body: {}",
+                String::from_utf8_lossy(&body_bytes)
+            );
             return protocol::anthropic_error_response(
                 &protocol::invalid_request_error(&format!("Invalid request format: {e}")),
                 StatusCode::BAD_REQUEST,
@@ -74,28 +87,36 @@ pub async fn proxy_handler(
 
     tracing::info!(
         "[req:{rid}] → {} {} (model={}, stream={}, msgs={}, tools={})",
-        method, path, original_model, is_stream, msg_count,
-        if has_tools { format!("{}", tool_count) } else { "none".to_string() }
+        method,
+        path,
+        original_model,
+        is_stream,
+        msg_count,
+        if has_tools {
+            format!("{}", tool_count)
+        } else {
+            "none".to_string()
+        }
     );
 
     // ── Phase 2: Convert to OpenAI format ─────────────────────────────────
     let t_convert_start = Instant::now();
-    let openai_req = match protocol::anthropic_to_openai_request(
-        anthropic_req,
-        &state.config.model_mapping,
-    ) {
-        Ok(req) => req,
-        Err(err) => {
-            tracing::error!("[req:{rid}] Protocol conversion failed");
-            return protocol::anthropic_error_response(&err, StatusCode::BAD_REQUEST);
-        }
-    };
+    let openai_req =
+        match protocol::anthropic_to_openai_request(anthropic_req, &state.config.model_mapping) {
+            Ok(req) => req,
+            Err(err) => {
+                tracing::error!("[req:{rid}] Protocol conversion failed");
+                return protocol::anthropic_error_response(&err, StatusCode::BAD_REQUEST);
+            }
+        };
     let openai_body = serde_json::to_vec(&openai_req).unwrap();
     let t_convert = t_convert_start.elapsed();
 
     tracing::debug!(
         "[req:{rid}] Converted: model→{} ({} bytes) in {:.1}ms",
-        openai_req.model, openai_body.len(), t_parse.as_secs_f64() * 1000.0
+        openai_req.model,
+        openai_body.len(),
+        t_parse.as_secs_f64() * 1000.0
     );
     tracing::debug!(
         "[req:{rid}] OpenAI request body:\n{}",
@@ -104,7 +125,10 @@ pub async fn proxy_handler(
 
     // ── Phase 3: Forward to backend ───────────────────────────────────────
     let backend_url = state.config.backend.url.trim_end_matches('/');
-    let forward_path = parts.uri.path().replace("/v1/messages", "/v1/chat/completions");
+    let forward_path = parts
+        .uri
+        .path()
+        .replace("/v1/messages", "/v1/chat/completions");
     let forward_url = format!("{}{}", backend_url, forward_path);
 
     let mut headers = reqwest::header::HeaderMap::new();
@@ -137,9 +161,7 @@ pub async fn proxy_handler(
     }
 
     if let Some(key) = api_key {
-        if let Ok(auth_value) =
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key))
-        {
+        if let Ok(auth_value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key)) {
             headers.insert(reqwest::header::AUTHORIZATION, auth_value);
         }
     }
@@ -151,15 +173,37 @@ pub async fn proxy_handler(
 
     tracing::debug!(
         "[req:{rid}] → Backend: POST {} ({} bytes)",
-        forward_url, openai_body.len()
+        forward_url,
+        openai_body.len()
     );
+
+    if is_stream {
+        let backend_method =
+            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
+        tracing::info!(
+            "[req:{rid}] Streaming response opened immediately; backend request will run inside SSE body"
+        );
+        let stream = crate::streaming::create_anthropic_stream_from_request(
+            state.http_client.clone(),
+            backend_method,
+            forward_url,
+            headers,
+            openai_body,
+            original_model,
+            rid.clone(),
+        );
+        let sse = Sse::new(stream).keep_alive(
+            axum::response::sse::KeepAlive::new().interval(Duration::from_secs(10)),
+        );
+        return sse.into_response();
+    }
 
     let t_backend_start = Instant::now();
     let result = state
         .http_client
         .request(method.clone(), &forward_url)
         .headers(headers)
-        .body(openai_body)
+        .body(openai_body.clone())
         .send()
         .await;
 
@@ -170,7 +214,8 @@ pub async fn proxy_handler(
 
             tracing::info!(
                 "[req:{rid}] ← Backend: {} {} in {:.0}ms",
-                status.as_u16(), status.canonical_reason().unwrap_or("Unknown"),
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("Unknown"),
                 t_backend.as_secs_f64() * 1000.0
             );
 
@@ -178,9 +223,20 @@ pub async fn proxy_handler(
             if !status.is_success() {
                 let error_body = resp.bytes().await.unwrap_or_default();
                 let error_str = String::from_utf8_lossy(&error_body);
+
+                // Dump request body to file for debugging
+                let dump_path = format!("/tmp/gsd-req-{}-{}.json", rid, status.as_u16());
+                if std::fs::write(&dump_path, &openai_body).is_ok() {
+                    tracing::warn!(
+                        "[req:{rid}] Request body dumped to {dump_path} ({} bytes). Test with:\n  curl -X POST {forward_url} -H 'Content-Type: application/json' -H 'Authorization: Bearer $KEY' -d @{dump_path}",
+                        openai_body.len()
+                    );
+                }
+
                 tracing::warn!(
                     "[req:{rid}] Backend error response (status={}):\n{}",
-                    status.as_u16(), error_str
+                    status.as_u16(),
+                    error_str
                 );
                 let total = start.elapsed();
                 tracing::info!(
@@ -196,25 +252,14 @@ pub async fn proxy_handler(
                 return protocol::anthropic_error_response(&error, status_code);
             }
 
-            // ── Streaming path ────────────────────────────────────────────
-            if is_stream {
-                tracing::info!("[req:{rid}] Streaming started, converting SSE events...");
-                let stream =
-                    crate::streaming::create_anthropic_stream(resp, original_model, rid.clone());
-                let sse = Sse::new(stream).keep_alive(
-                    axum::response::sse::KeepAlive::new()
-                        .interval(Duration::from_secs(30)),
-                );
-                return sse.into_response();
-            }
-
             // ── Non-streaming path ────────────────────────────────────────
             let body_bytes = resp.bytes().await.unwrap_or_default();
             let body_str = String::from_utf8_lossy(&body_bytes);
 
             tracing::debug!(
                 "[req:{rid}] Backend response body ({} bytes):\n{}",
-                body_bytes.len(), body_str
+                body_bytes.len(),
+                body_str
             );
 
             let t_response_start = Instant::now();
@@ -263,20 +308,31 @@ pub async fn proxy_handler(
         Err(e) => {
             let t_backend = t_backend_start.elapsed();
             let total = start.elapsed();
+            let error_detail = error_chain(&e);
+            let dump_path = format!("/tmp/gsd-req-{}-send-error.json", rid);
+            if std::fs::write(&dump_path, &openai_body).is_ok() {
+                tracing::warn!(
+                    "[req:{rid}] Request body dumped to {dump_path} after send error ({} bytes)",
+                    openai_body.len()
+                );
+            }
             if e.is_timeout() {
                 tracing::error!(
-                    "[req:{rid}] Backend timeout after {:.0}ms",
-                    t_backend.as_secs_f64() * 1000.0
+                    "[req:{rid}] Backend timeout after {:.0}ms: {}",
+                    t_backend.as_secs_f64() * 1000.0,
+                    error_detail
                 );
             } else if e.is_connect() {
                 tracing::error!(
-                    "[req:{rid}] Backend connection failed: {e} ({:.0}ms)",
-                    t_backend.as_secs_f64() * 1000.0
+                    "[req:{rid}] Backend connection failed in {:.0}ms: {}",
+                    t_backend.as_secs_f64() * 1000.0,
+                    error_detail
                 );
             } else {
                 tracing::error!(
-                    "[req:{rid}] Backend request error: {e} ({:.0}ms)",
-                    t_backend.as_secs_f64() * 1000.0
+                    "[req:{rid}] Backend request error in {:.0}ms: {}",
+                    t_backend.as_secs_f64() * 1000.0,
+                    error_detail
                 );
             }
             tracing::info!(
@@ -287,7 +343,7 @@ pub async fn proxy_handler(
                 t_backend.as_secs_f64() * 1000.0
             );
             protocol::anthropic_error_response(
-                &protocol::backend_unreachable_error(&e.to_string()),
+                &protocol::backend_unreachable_error(&error_detail),
                 StatusCode::BAD_GATEWAY,
             )
         }
