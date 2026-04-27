@@ -27,11 +27,11 @@ Build a Rust proxy that makes Claude Code believe it is talking to an Anthropic 
   3. A request to `/health` returns HTTP 200
   4. Requests include the client's API key in the Authorization header forwarded to the backend
   5. Each request logs the path, response status code, and elapsed time to stdout
-**Plans**: TBD
+**Plans**: 2 plans
 
 Plans:
-- [ ] 01-01: TBD
-- [ ] 01-02: TBD
+- [ ] 01-01-PLAN.md -- Project scaffold, config module, CLI args, TOML parsing with env var override
+- [ ] 01-02-PLAN.md -- HTTP server, pass-through proxy, model mapping, request logging, health check
 
 ### Phase 2: Core Protocol
 **Goal**: Claude Code can send a non-streaming Anthropic Messages API request and receive a correctly formatted Anthropic response, with all text and system message content properly converted
