@@ -42,19 +42,33 @@ pub fn anthropic_to_openai_request(
     for msg in &anthropic_req.messages {
         match &msg.content {
             AnthropicContent::Blocks(blocks) => {
-                // Check if any block is a tool_result
                 let mut text_parts: Vec<String> = Vec::new();
-                let mut has_tool_result = false;
+                let mut tool_result_msgs: Vec<OpenAIMessage> = Vec::new();
+                let mut tool_calls: Vec<OpenAIToolCall> = Vec::new();
 
                 for block in blocks {
                     if block.r#type == "tool_result" {
-                        has_tool_result = true;
                         let tool_content = extract_tool_result_content(block);
-                        messages.push(OpenAIMessage {
+                        tool_result_msgs.push(OpenAIMessage {
                             role: "tool".to_string(),
                             content: Some(tool_content),
                             tool_calls: None,
                             tool_call_id: block.tool_use_id.clone(),
+                        });
+                    } else if block.r#type == "tool_use" {
+                        // Convert Anthropic tool_use blocks to OpenAI tool_calls on assistant messages
+                        let arguments = block
+                            .input
+                            .as_ref()
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "{}".to_string());
+                        tool_calls.push(OpenAIToolCall {
+                            id: block.id.clone().unwrap_or_default(),
+                            r#type: "function".to_string(),
+                            function: OpenAIFunctionCall {
+                                name: block.name.clone().unwrap_or_default(),
+                                arguments,
+                            },
                         });
                     } else if block.r#type == "text" {
                         if let Some(ref text) = block.text {
@@ -63,21 +77,45 @@ pub fn anthropic_to_openai_request(
                     } else {
                         tracing::warn!(
                             block_type = %block.r#type,
-                            "Skipping non-text content block in message conversion"
+                            "Skipping unsupported content block in message conversion"
                         );
                     }
                 }
 
-                // If there are text blocks alongside tool_results, emit them as a user message
-                if !text_parts.is_empty() && has_tool_result {
+                // Build the primary message for this Anthropic message
+                let has_tool_results = !tool_result_msgs.is_empty();
+                let has_tool_calls = !tool_calls.is_empty();
+                let has_text = !text_parts.is_empty();
+
+                if has_tool_calls {
+                    // Assistant message with tool_calls: content is optional text, tool_calls array
+                    let content = if has_text {
+                        Some(text_parts.join(" "))
+                    } else {
+                        None
+                    };
                     messages.push(OpenAIMessage {
                         role: msg.role.clone(),
-                        content: Some(text_parts.join(" ")),
-                        tool_calls: None,
+                        content,
+                        tool_calls: Some(tool_calls),
                         tool_call_id: None,
                     });
-                } else if !has_tool_result {
-                    // No tool_result blocks, just concatenate text as before
+                } else if has_tool_results {
+                    // User message with tool_results: emit tool role messages first
+                    // then any text as a separate user message
+                    for tr in tool_result_msgs {
+                        messages.push(tr);
+                    }
+                    if has_text {
+                        messages.push(OpenAIMessage {
+                            role: msg.role.clone(),
+                            content: Some(text_parts.join(" ")),
+                            tool_calls: None,
+                            tool_call_id: None,
+                        });
+                    }
+                } else {
+                    // No tool blocks, just concatenate text
                     messages.push(OpenAIMessage {
                         role: msg.role.clone(),
                         content: Some(text_parts.join(" ")),
@@ -1152,6 +1190,79 @@ mod tests {
         assert_eq!(result.content.len(), 1);
         assert_eq!(result.content[0].r#type, "tool_use");
         assert_eq!(result.content[0].input, Some(serde_json::json!({})));
+    }
+
+    #[test]
+    fn test_tool_use_in_assistant_message() {
+        // When Claude Code sends a multi-turn history where the assistant
+        // previously made tool calls, those appear as tool_use content blocks
+        // on the assistant message. They must convert to OpenAI tool_calls.
+        let req = AnthropicRequest {
+            messages: vec![
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::String("What's the weather?".to_string()),
+                },
+                AnthropicMessage {
+                    role: "assistant".to_string(),
+                    content: AnthropicContent::Blocks(vec![
+                        AnthropicContentBlock {
+                            r#type: "text".to_string(),
+                            text: Some("Let me check.".to_string()),
+                            id: None,
+                            name: None,
+                            input: None,
+                            tool_use_id: None,
+                            content: None,
+                        },
+                        AnthropicContentBlock {
+                            r#type: "tool_use".to_string(),
+                            text: None,
+                            id: Some("toolu_01A".to_string()),
+                            name: Some("get_weather".to_string()),
+                            input: Some(serde_json::json!({"location": "SF"})),
+                            tool_use_id: None,
+                            content: None,
+                        },
+                    ]),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::Blocks(vec![AnthropicContentBlock {
+                        r#type: "tool_result".to_string(),
+                        text: None,
+                        id: None,
+                        name: None,
+                        input: None,
+                        tool_use_id: Some("toolu_01A".to_string()),
+                        content: Some(serde_json::Value::String("15C sunny".to_string())),
+                    }]),
+                },
+            ],
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.messages.len(), 3);
+
+        // Message 0: user text
+        assert_eq!(result.messages[0].role, "user");
+        assert_eq!(result.messages[0].content, Some("What's the weather?".to_string()));
+
+        // Message 1: assistant with tool_calls
+        assert_eq!(result.messages[1].role, "assistant");
+        assert_eq!(result.messages[1].content, Some("Let me check.".to_string()));
+        let calls = result.messages[1].tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "toolu_01A");
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[0].function.arguments, r#"{"location":"SF"}"#);
+
+        // Message 2: tool result
+        assert_eq!(result.messages[2].role, "tool");
+        assert_eq!(result.messages[2].tool_call_id, Some("toolu_01A".to_string()));
+        assert_eq!(result.messages[2].content, Some("15C sunny".to_string()));
     }
 
     // ── Error conversion tests (Plan 02-02) ────────────────────────────────
