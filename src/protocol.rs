@@ -118,3 +118,256 @@ pub fn invalid_request_error(msg: &str) -> AnthropicErrorResponse {
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn basic_request() -> AnthropicRequest {
+        AnthropicRequest {
+            model: "claude-sonnet-4-20250514".to_string(),
+            messages: vec![AnthropicMessage {
+                role: "user".to_string(),
+                content: AnthropicContent::String("Hello".to_string()),
+            }],
+            max_tokens: Some(1024),
+            system: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            stream: None,
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn test_basic_text_request() {
+        let req = basic_request();
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.model, "claude-sonnet-4-20250514");
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].role, "user");
+        assert_eq!(result.messages[0].content, Some("Hello".to_string()));
+        assert_eq!(result.max_completion_tokens, Some(1024));
+    }
+
+    #[test]
+    fn test_content_block_array() {
+        let req = AnthropicRequest {
+            messages: vec![AnthropicMessage {
+                role: "user".to_string(),
+                content: AnthropicContent::Blocks(vec![
+                    AnthropicContentBlock {
+                        r#type: "text".to_string(),
+                        text: Some("Hello".to_string()),
+                    },
+                    AnthropicContentBlock {
+                        r#type: "text".to_string(),
+                        text: Some(" World".to_string()),
+                    },
+                ]),
+            }],
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].content, Some("Hello  World".to_string()));
+    }
+
+    #[test]
+    fn test_system_prompt_string() {
+        let req = AnthropicRequest {
+            system: Some(AnthropicSystemContent::String("You are helpful".to_string())),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.messages.len(), 2);
+        assert_eq!(result.messages[0].role, "system");
+        assert_eq!(result.messages[0].content, Some("You are helpful".to_string()));
+        assert_eq!(result.messages[1].role, "user");
+    }
+
+    #[test]
+    fn test_system_prompt_array() {
+        let req = AnthropicRequest {
+            system: Some(AnthropicSystemContent::Blocks(vec![
+                AnthropicTextBlock {
+                    r#type: "text".to_string(),
+                    text: "You are helpful.".to_string(),
+                },
+                AnthropicTextBlock {
+                    r#type: "text".to_string(),
+                    text: "Be concise.".to_string(),
+                },
+            ])),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.messages.len(), 2);
+        assert_eq!(result.messages[0].role, "system");
+        assert_eq!(
+            result.messages[0].content,
+            Some("You are helpful. Be concise.".to_string())
+        );
+    }
+
+    #[test]
+    fn test_multi_turn_conversation() {
+        let req = AnthropicRequest {
+            messages: vec![
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::String("What is 2+2?".to_string()),
+                },
+                AnthropicMessage {
+                    role: "assistant".to_string(),
+                    content: AnthropicContent::String("4".to_string()),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: AnthropicContent::String("And 3+3?".to_string()),
+                },
+            ],
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.messages.len(), 3);
+        assert_eq!(result.messages[0].role, "user");
+        assert_eq!(result.messages[1].role, "assistant");
+        assert_eq!(result.messages[2].role, "user");
+        assert_eq!(result.messages[0].content, Some("What is 2+2?".to_string()));
+        assert_eq!(result.messages[1].content, Some("4".to_string()));
+        assert_eq!(result.messages[2].content, Some("And 3+3?".to_string()));
+    }
+
+    #[test]
+    fn test_model_mapping() {
+        let req = basic_request();
+        let mut mapping = HashMap::new();
+        mapping.insert(
+            "claude-sonnet-4-20250514".to_string(),
+            "gpt-4o".to_string(),
+        );
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.model, "gpt-4o");
+    }
+
+    #[test]
+    fn test_model_unmapped() {
+        let req = basic_request();
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.model, "claude-sonnet-4-20250514");
+    }
+
+    #[test]
+    fn test_missing_model_error() {
+        let req = AnthropicRequest {
+            model: "".to_string(),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping);
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.r#type, "error");
+        assert_eq!(err.error.r#type, "invalid_request_error");
+    }
+
+    #[test]
+    fn test_empty_messages_error() {
+        let req = AnthropicRequest {
+            messages: vec![],
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping);
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.error.r#type, "invalid_request_error");
+    }
+
+    #[test]
+    fn test_non_text_blocks_skipped() {
+        let req = AnthropicRequest {
+            messages: vec![AnthropicMessage {
+                role: "user".to_string(),
+                content: AnthropicContent::Blocks(vec![
+                    AnthropicContentBlock {
+                        r#type: "image".to_string(),
+                        text: None,
+                    },
+                    AnthropicContentBlock {
+                        r#type: "text".to_string(),
+                        text: Some("Hello".to_string()),
+                    },
+                ]),
+            }],
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        // Only text block extracted, image block skipped without panic
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].content, Some("Hello".to_string()));
+    }
+
+    #[test]
+    fn test_optional_fields_passthrough() {
+        let req = AnthropicRequest {
+            temperature: Some(0.5),
+            top_p: Some(0.9),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.temperature, Some(0.5));
+        assert_eq!(result.top_p, Some(0.9));
+    }
+
+    #[test]
+    fn test_stop_sequences_mapped() {
+        let req = AnthropicRequest {
+            stop_sequences: Some(vec!["STOP".to_string()]),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        match result.stop {
+            Some(StopSequences::Multiple(seqs)) => {
+                assert_eq!(seqs, vec!["STOP"]);
+            }
+            _ => panic!("Expected stop sequences"),
+        }
+    }
+
+    #[test]
+    fn test_max_tokens_mapped() {
+        let req = AnthropicRequest {
+            max_tokens: Some(2048),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.max_completion_tokens, Some(2048));
+    }
+}
