@@ -40,19 +40,92 @@ pub fn anthropic_to_openai_request(
 
     // Convert each Anthropic message
     for msg in &anthropic_req.messages {
-        let content = extract_text_content(&msg.content);
-        messages.push(OpenAIMessage {
-            role: msg.role.clone(),
-            content: Some(content),
-            tool_calls: None,
-            tool_call_id: None,
-        });
+        match &msg.content {
+            AnthropicContent::Blocks(blocks) => {
+                // Check if any block is a tool_result
+                let mut text_parts: Vec<String> = Vec::new();
+                let mut has_tool_result = false;
+
+                for block in blocks {
+                    if block.r#type == "tool_result" {
+                        has_tool_result = true;
+                        let tool_content = extract_tool_result_content(block);
+                        messages.push(OpenAIMessage {
+                            role: "tool".to_string(),
+                            content: Some(tool_content),
+                            tool_calls: None,
+                            tool_call_id: block.tool_use_id.clone(),
+                        });
+                    } else if block.r#type == "text" {
+                        if let Some(ref text) = block.text {
+                            text_parts.push(text.clone());
+                        }
+                    } else {
+                        tracing::warn!(
+                            block_type = %block.r#type,
+                            "Skipping non-text content block in message conversion"
+                        );
+                    }
+                }
+
+                // If there are text blocks alongside tool_results, emit them as a user message
+                if !text_parts.is_empty() && has_tool_result {
+                    messages.push(OpenAIMessage {
+                        role: msg.role.clone(),
+                        content: Some(text_parts.join(" ")),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                } else if !has_tool_result {
+                    // No tool_result blocks, just concatenate text as before
+                    messages.push(OpenAIMessage {
+                        role: msg.role.clone(),
+                        content: Some(text_parts.join(" ")),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                }
+            }
+            AnthropicContent::String(s) => {
+                messages.push(OpenAIMessage {
+                    role: msg.role.clone(),
+                    content: Some(s.clone()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+            }
+        }
     }
 
     // Build stop sequences if present
     let stop = anthropic_req
         .stop_sequences
         .map(|seqs| StopSequences::Multiple(seqs));
+
+    // Convert tool definitions if present (per D-11, D-12)
+    let tools = anthropic_req.tools.map(|anthropic_tools| {
+        anthropic_tools
+            .into_iter()
+            .map(|t| OpenAITool {
+                r#type: "function".to_string(),
+                function: OpenAIFunction {
+                    name: t.name,
+                    description: t.description,
+                    parameters: t.input_schema,
+                },
+            })
+            .collect::<Vec<_>>()
+    });
+
+    // Convert tool_choice if present (per D-13)
+    let tool_choice = anthropic_req.tool_choice.map(|tc| match tc {
+        AnthropicToolChoice::Auto => OpenAIToolChoice::String("auto".to_string()),
+        AnthropicToolChoice::Any => OpenAIToolChoice::String("required".to_string()),
+        AnthropicToolChoice::Tool { name } => OpenAIToolChoice::Object {
+            r#type: "function".to_string(),
+            function: OpenAIToolChoiceFunction { name },
+        },
+    });
 
     Ok(OpenAIRequest {
         model,
@@ -62,8 +135,8 @@ pub fn anthropic_to_openai_request(
         top_p: anthropic_req.top_p,
         stop,
         stream: anthropic_req.stream,
-        tools: None,
-        tool_choice: None,
+        tools,
+        tool_choice,
     })
 }
 
@@ -113,6 +186,34 @@ fn extract_system_text(system: &AnthropicSystemContent) -> String {
             }
             result
         }
+    }
+}
+
+/// Extract text content from a tool_result content block.
+///
+/// The `content` field can be a string or an array of text blocks.
+/// Returns a plain text string suitable for the OpenAI tool role message.
+fn extract_tool_result_content(block: &AnthropicContentBlock) -> String {
+    match &block.content {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut result = String::new();
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    if obj.get("type").and_then(|v| v.as_str()) == Some("text") {
+                        if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
+                            if !result.is_empty() {
+                                result.push(' ');
+                            }
+                            result.push_str(text);
+                        }
+                    }
+                }
+            }
+            result
+        }
+        Some(other) => other.to_string(),
+        None => String::new(),
     }
 }
 
