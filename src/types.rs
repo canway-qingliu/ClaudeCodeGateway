@@ -37,7 +37,7 @@ pub enum AnthropicContent {
     Blocks(Vec<AnthropicContentBlock>),
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct AnthropicContentBlock {
     #[serde(rename = "type")]
     pub r#type: String,

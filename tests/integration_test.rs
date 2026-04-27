@@ -35,7 +35,7 @@ fn test_health_check() {
 fn test_proxy_forwards_anthropic_request() {
     let resp = client()
         .post("http://localhost:8080/v1/messages")
-        .header("Authorization", format!("Bearer {}", api_key()))
+        .header("x-api-key", api_key())
         .header("Content-Type", "application/json")
         .header("anthropic-version", "2023-06-01")
         .json(&serde_json::json!({
@@ -52,8 +52,15 @@ fn test_proxy_forwards_anthropic_request() {
             println!("Status: {status}");
             println!("Body: {body:#?}");
             assert!(status.is_success(), "Request failed: {status}, body: {body}");
+            // Response should be in Anthropic format
             assert_eq!(body["type"], "message");
             assert_eq!(body["role"], "assistant");
+            // ID should have msg_ prefix
+            assert!(body["id"].as_str().unwrap_or("").starts_with("msg_"));
+            // Content should be an array of text blocks
+            let content = body["content"].as_array().expect("content should be array");
+            assert!(!content.is_empty());
+            assert_eq!(content[0]["type"], "text");
         }
         Err(e) => panic!("Request failed: {e} — is proxy running on port 8080?"),
     }
@@ -63,15 +70,20 @@ fn test_proxy_forwards_anthropic_request() {
 fn test_proxy_handles_invalid_json() {
     let resp = client()
         .post("http://localhost:8080/v1/messages")
-        .header("Authorization", format!("Bearer {}", api_key()))
+        .header("x-api-key", api_key())
         .header("Content-Type", "application/json")
         .body("not valid json")
         .send();
 
     match resp {
         Ok(r) => {
-            // Backend should return an error, not crash the proxy
-            println!("Status: {}", r.status());
+            let status = r.status();
+            let body: serde_json::Value = r.json().unwrap_or_default();
+            println!("Status: {status}");
+            // Proxy should return 400 with Anthropic error format
+            assert_eq!(status, 400, "Expected 400 for invalid JSON, got: {status}");
+            assert_eq!(body["type"], "error");
+            assert_eq!(body["error"]["type"], "invalid_request_error");
         }
         Err(e) => panic!("Proxy crashed on invalid JSON: {e}"),
     }
@@ -81,7 +93,7 @@ fn test_proxy_handles_invalid_json() {
 fn test_proxy_streams_response() {
     let resp = client()
         .post("http://localhost:8080/v1/messages")
-        .header("Authorization", format!("Bearer {}", api_key()))
+        .header("x-api-key", api_key())
         .header("Content-Type", "application/json")
         .header("anthropic-version", "2023-06-01")
         .json(&serde_json::json!({

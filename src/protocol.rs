@@ -504,4 +504,219 @@ mod tests {
 
         assert_eq!(result.max_completion_tokens, Some(2048));
     }
+
+    // ── Response conversion tests (Plan 02-02) ─────────────────────────────
+
+    fn basic_openai_response() -> OpenAIResponse {
+        OpenAIResponse {
+            id: "chatcmpl-test123".to_string(),
+            object: "chat.completion".to_string(),
+            created: 1741569952,
+            model: "gpt-4o".to_string(),
+            choices: vec![OpenAIChoice {
+                index: 0,
+                message: OpenAIResponseMessage {
+                    role: "assistant".to_string(),
+                    content: Some("Hello!".to_string()),
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: OpenAIUsage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+            },
+        }
+    }
+
+    #[test]
+    fn test_basic_response_conversion() {
+        let openai = basic_openai_response();
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.r#type, "message");
+        assert_eq!(result.role, "assistant");
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.content[0].r#type, "text");
+        assert_eq!(result.content[0].text, Some("Hello!".to_string()));
+        assert_eq!(result.stop_reason, Some("end_turn".to_string()));
+        assert!(result.id.starts_with("msg_"));
+    }
+
+    #[test]
+    fn test_null_content_response() {
+        let openai = OpenAIResponse {
+            choices: vec![OpenAIChoice {
+                index: 0,
+                message: OpenAIResponseMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.content, vec![]);
+    }
+
+    #[test]
+    fn test_length_finish_reason() {
+        let openai = OpenAIResponse {
+            choices: vec![OpenAIChoice {
+                finish_reason: Some("length".to_string()),
+                ..basic_openai_response().choices.into_iter().next().unwrap()
+            }],
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.stop_reason, Some("max_tokens".to_string()));
+    }
+
+    #[test]
+    fn test_content_filter_finish_reason() {
+        let openai = OpenAIResponse {
+            choices: vec![OpenAIChoice {
+                finish_reason: Some("content_filter".to_string()),
+                ..basic_openai_response().choices.into_iter().next().unwrap()
+            }],
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.stop_reason, Some("end_turn".to_string()));
+    }
+
+    #[test]
+    fn test_usage_mapping() {
+        let openai = OpenAIResponse {
+            usage: OpenAIUsage {
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                total_tokens: 150,
+            },
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.usage.input_tokens, 100);
+        assert_eq!(result.usage.output_tokens, 50);
+    }
+
+    #[test]
+    fn test_response_id_format() {
+        let openai = basic_openai_response();
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert!(result.id.starts_with("msg_"));
+        // ID should be msg_ followed by 24 hex chars
+        let id_part = &result.id[4..];
+        assert_eq!(id_part.len(), 24);
+        assert!(id_part.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_response_uses_original_model() {
+        let openai = basic_openai_response();
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.model, "claude-sonnet-4-6");
+        // Should NOT be the backend model from the OpenAI response
+        assert_ne!(result.model, "gpt-4o");
+    }
+
+    #[test]
+    fn test_empty_choices() {
+        let openai = OpenAIResponse {
+            choices: vec![],
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.content, vec![]);
+        assert_eq!(result.stop_reason, Some("end_turn".to_string()));
+    }
+
+    // ── Error conversion tests (Plan 02-02) ────────────────────────────────
+
+    #[test]
+    fn test_error_400() {
+        let body = r#"{"error":{"message":"Bad request","type":"invalid_request_error","param":null,"code":null}}"#;
+        let result = openai_error_to_anthropic(400, body);
+
+        assert_eq!(result.r#type, "error");
+        assert_eq!(result.error.r#type, "invalid_request_error");
+        assert_eq!(result.error.message, "Bad request");
+    }
+
+    #[test]
+    fn test_error_401() {
+        let body = r#"{"error":{"message":"Invalid API key","type":"authentication_error"}}"#;
+        let result = openai_error_to_anthropic(401, body);
+
+        assert_eq!(result.error.r#type, "authentication_error");
+        assert_eq!(result.error.message, "Invalid API key");
+    }
+
+    #[test]
+    fn test_error_429() {
+        let body = r#"{"error":{"message":"Rate limit exceeded","type":"rate_limit_error"}}"#;
+        let result = openai_error_to_anthropic(429, body);
+
+        assert_eq!(result.error.r#type, "rate_limit_error");
+    }
+
+    #[test]
+    fn test_error_500() {
+        let body = r#"{"error":{"message":"Internal error","type":"server_error"}}"#;
+        let result = openai_error_to_anthropic(500, body);
+
+        assert_eq!(result.error.r#type, "api_error");
+        assert_eq!(result.error.message, "Internal error");
+    }
+
+    #[test]
+    fn test_error_malformed_body() {
+        let body = "this is not json at all";
+        let result = openai_error_to_anthropic(500, body);
+
+        assert_eq!(result.r#type, "error");
+        assert_eq!(result.error.r#type, "api_error");
+        assert_eq!(result.error.message, "Backend returned an error");
+    }
+
+    #[test]
+    fn test_backend_unreachable_error() {
+        let result = backend_unreachable_error("connection refused");
+
+        assert_eq!(result.r#type, "error");
+        assert_eq!(result.error.r#type, "api_error");
+        assert_eq!(result.error.message, "connection refused");
+    }
+
+    #[test]
+    fn test_error_response_json_format() {
+        let error = AnthropicErrorResponse {
+            r#type: "error".to_string(),
+            error: AnthropicErrorDetail {
+                r#type: "invalid_request_error".to_string(),
+                message: "test error".to_string(),
+            },
+        };
+        let response = anthropic_error_response(&error, axum::http::StatusCode::BAD_REQUEST);
+
+        // Verify the response status
+        assert_eq!(response.status(), 400);
+
+        // We can't easily inspect the body of an Axum Response in tests,
+        // but we can verify it was constructed without panic
+        // and verify the error serializes correctly
+        let json = serde_json::to_string(&error).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["error"]["type"], "invalid_request_error");
+        assert_eq!(parsed["error"]["message"], "test error");
+    }
 }
