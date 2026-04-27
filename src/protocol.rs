@@ -169,7 +169,6 @@ pub fn anthropic_to_openai_request(
         model,
         messages,
         max_tokens: anthropic_req.max_tokens,
-        max_completion_tokens: anthropic_req.max_tokens,
         temperature: anthropic_req.temperature,
         top_p: anthropic_req.top_p,
         stop,
@@ -469,7 +468,7 @@ mod tests {
         assert_eq!(result.messages.len(), 1);
         assert_eq!(result.messages[0].role, "user");
         assert_eq!(result.messages[0].content, Some("Hello".to_string()));
-        assert_eq!(result.max_completion_tokens, Some(1024));
+        assert_eq!(result.max_tokens, Some(1024));
     }
 
     #[test]
@@ -706,7 +705,7 @@ mod tests {
         let mapping = HashMap::new();
         let result = anthropic_to_openai_request(req, &mapping).unwrap();
 
-        assert_eq!(result.max_completion_tokens, Some(2048));
+        assert_eq!(result.max_tokens, Some(2048));
     }
 
     // ── Response conversion tests (Plan 02-02) ─────────────────────────────
@@ -1268,8 +1267,7 @@ mod tests {
 
     #[test]
     fn test_openai_request_serialization_format() {
-        // Verify the serialized JSON includes both max_tokens and max_completion_tokens
-        // for compatibility with third-party OpenAI gateways
+        // Verify max_tokens is used (widely compatible with third-party gateways)
         let req = AnthropicRequest {
             model: "claude-sonnet-4-6".to_string(),
             max_tokens: Some(1024),
@@ -1286,9 +1284,9 @@ mod tests {
         let json = serde_json::to_string(&openai_req).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
 
-        // Should include both fields for maximum compatibility
-        assert!(parsed.get("max_completion_tokens").is_some());
+        // Should use max_tokens (widely compatible with third-party gateways)
         assert!(parsed.get("max_tokens").is_some());
+        assert!(parsed.get("max_completion_tokens").is_none());
         assert_eq!(parsed["model"], "claude-sonnet-4-6");
         assert!(parsed["messages"].is_array());
     }
