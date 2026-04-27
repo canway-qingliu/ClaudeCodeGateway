@@ -806,6 +806,354 @@ mod tests {
         assert_eq!(result.stop_reason, Some("end_turn".to_string()));
     }
 
+    // ── Tool conversion tests (Plan 03-01) ──────────────────────────────────
+
+    #[test]
+    fn test_tool_definition_conversion() {
+        let req = AnthropicRequest {
+            tools: Some(vec![AnthropicTool {
+                name: "get_weather".to_string(),
+                description: Some("Get weather for a location".to_string()),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"}
+                    },
+                    "required": ["location"]
+                }),
+            }]),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        let tools = result.tools.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].r#type, "function");
+        assert_eq!(tools[0].function.name, "get_weather");
+        assert_eq!(
+            tools[0].function.description,
+            Some("Get weather for a location".to_string())
+        );
+        assert_eq!(tools[0].function.parameters["type"], "object");
+        assert!(tools[0].function.parameters["properties"]["location"].is_object());
+    }
+
+    #[test]
+    fn test_tool_choice_auto() {
+        let req = AnthropicRequest {
+            tool_choice: Some(AnthropicToolChoice::Auto),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        match result.tool_choice {
+            Some(OpenAIToolChoice::String(s)) => assert_eq!(s, "auto"),
+            _ => panic!("Expected OpenAIToolChoice::String(\"auto\")"),
+        }
+    }
+
+    #[test]
+    fn test_tool_choice_any() {
+        let req = AnthropicRequest {
+            tool_choice: Some(AnthropicToolChoice::Any),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        match result.tool_choice {
+            Some(OpenAIToolChoice::String(s)) => assert_eq!(s, "required"),
+            _ => panic!("Expected OpenAIToolChoice::String(\"required\")"),
+        }
+    }
+
+    #[test]
+    fn test_tool_choice_specific_tool() {
+        let req = AnthropicRequest {
+            tool_choice: Some(AnthropicToolChoice::Tool {
+                name: "get_weather".to_string(),
+            }),
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        match result.tool_choice {
+            Some(OpenAIToolChoice::Object { r#type, function }) => {
+                assert_eq!(r#type, "function");
+                assert_eq!(function.name, "get_weather");
+            }
+            _ => panic!("Expected OpenAIToolChoice::Object"),
+        }
+    }
+
+    #[test]
+    fn test_no_tools_no_tool_choice() {
+        let req = basic_request();
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert!(result.tools.is_none());
+        assert!(result.tool_choice.is_none());
+    }
+
+    #[test]
+    fn test_tool_result_message_conversion() {
+        let req = AnthropicRequest {
+            messages: vec![AnthropicMessage {
+                role: "user".to_string(),
+                content: AnthropicContent::Blocks(vec![AnthropicContentBlock {
+                    r#type: "tool_result".to_string(),
+                    text: None,
+                    id: None,
+                    name: None,
+                    input: None,
+                    tool_use_id: Some("toolu_01A".to_string()),
+                    content: Some(serde_json::Value::String("15C".to_string())),
+                }]),
+            }],
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].role, "tool");
+        assert_eq!(result.messages[0].tool_call_id, Some("toolu_01A".to_string()));
+        assert_eq!(result.messages[0].content, Some("15C".to_string()));
+    }
+
+    #[test]
+    fn test_tool_result_with_text_blocks() {
+        let req = AnthropicRequest {
+            messages: vec![AnthropicMessage {
+                role: "user".to_string(),
+                content: AnthropicContent::Blocks(vec![
+                    AnthropicContentBlock {
+                        r#type: "text".to_string(),
+                        text: Some("Here is the result".to_string()),
+                        id: None,
+                        name: None,
+                        input: None,
+                        tool_use_id: None,
+                        content: None,
+                    },
+                    AnthropicContentBlock {
+                        r#type: "tool_result".to_string(),
+                        text: None,
+                        id: None,
+                        name: None,
+                        input: None,
+                        tool_use_id: Some("toolu_01A".to_string()),
+                        content: Some(serde_json::Value::String("15C".to_string())),
+                    },
+                ]),
+            }],
+            ..basic_request()
+        };
+        let mapping = HashMap::new();
+        let result = anthropic_to_openai_request(req, &mapping).unwrap();
+
+        // Should have 2 messages: tool result + user text
+        assert_eq!(result.messages.len(), 2);
+        // First: tool result
+        assert_eq!(result.messages[0].role, "tool");
+        assert_eq!(result.messages[0].tool_call_id, Some("toolu_01A".to_string()));
+        // Second: user text
+        assert_eq!(result.messages[1].role, "user");
+        assert_eq!(result.messages[1].content, Some("Here is the result".to_string()));
+    }
+
+    #[test]
+    fn test_tool_calls_response_conversion() {
+        let openai = OpenAIResponse {
+            choices: vec![OpenAIChoice {
+                index: 0,
+                message: OpenAIResponseMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![OpenAIToolCall {
+                        id: "call_abc123".to_string(),
+                        r#type: "function".to_string(),
+                        function: OpenAIFunctionCall {
+                            name: "get_weather".to_string(),
+                            arguments: r#"{"location":"SF"}"#.to_string(),
+                        },
+                    }]),
+                },
+                finish_reason: Some("tool_calls".to_string()),
+            }],
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.content[0].r#type, "tool_use");
+        assert_eq!(result.content[0].id, Some("call_abc123".to_string()));
+        assert_eq!(result.content[0].name, Some("get_weather".to_string()));
+        assert_eq!(result.content[0].input, Some(serde_json::json!({"location": "SF"})));
+        assert_eq!(result.stop_reason, Some("tool_use".to_string()));
+    }
+
+    #[test]
+    fn test_parallel_tool_calls() {
+        let openai = OpenAIResponse {
+            choices: vec![OpenAIChoice {
+                index: 0,
+                message: OpenAIResponseMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![
+                        OpenAIToolCall {
+                            id: "call_001".to_string(),
+                            r#type: "function".to_string(),
+                            function: OpenAIFunctionCall {
+                                name: "get_weather".to_string(),
+                                arguments: r#"{"location":"SF"}"#.to_string(),
+                            },
+                        },
+                        OpenAIToolCall {
+                            id: "call_002".to_string(),
+                            r#type: "function".to_string(),
+                            function: OpenAIFunctionCall {
+                                name: "get_time".to_string(),
+                                arguments: r#"{"timezone":"PST"}"#.to_string(),
+                            },
+                        },
+                    ]),
+                },
+                finish_reason: Some("tool_calls".to_string()),
+            }],
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.content.len(), 2);
+        assert_eq!(result.content[0].r#type, "tool_use");
+        assert_eq!(result.content[0].id, Some("call_001".to_string()));
+        assert_eq!(result.content[0].name, Some("get_weather".to_string()));
+        assert_eq!(result.content[1].r#type, "tool_use");
+        assert_eq!(result.content[1].id, Some("call_002".to_string()));
+        assert_eq!(result.content[1].name, Some("get_time".to_string()));
+    }
+
+    #[test]
+    fn test_tool_calls_arguments_parse_failure() {
+        let openai = OpenAIResponse {
+            choices: vec![OpenAIChoice {
+                index: 0,
+                message: OpenAIResponseMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![OpenAIToolCall {
+                        id: "call_bad".to_string(),
+                        r#type: "function".to_string(),
+                        function: OpenAIFunctionCall {
+                            name: "broken_tool".to_string(),
+                            arguments: "not valid json".to_string(),
+                        },
+                    }]),
+                },
+                finish_reason: Some("tool_calls".to_string()),
+            }],
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.content[0].r#type, "tool_use");
+        // Fallback to empty object
+        assert_eq!(result.content[0].input, Some(serde_json::json!({})));
+    }
+
+    #[test]
+    fn test_tool_calls_finish_reason() {
+        let openai = OpenAIResponse {
+            choices: vec![OpenAIChoice {
+                index: 0,
+                message: OpenAIResponseMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![OpenAIToolCall {
+                        id: "call_abc".to_string(),
+                        r#type: "function".to_string(),
+                        function: OpenAIFunctionCall {
+                            name: "get_weather".to_string(),
+                            arguments: "{}".to_string(),
+                        },
+                    }]),
+                },
+                finish_reason: Some("tool_calls".to_string()),
+            }],
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.stop_reason, Some("tool_use".to_string()));
+    }
+
+    #[test]
+    fn test_mixed_text_and_tool_calls() {
+        let openai = OpenAIResponse {
+            choices: vec![OpenAIChoice {
+                index: 0,
+                message: OpenAIResponseMessage {
+                    role: "assistant".to_string(),
+                    content: Some("Let me check the weather.".to_string()),
+                    tool_calls: Some(vec![OpenAIToolCall {
+                        id: "call_abc".to_string(),
+                        r#type: "function".to_string(),
+                        function: OpenAIFunctionCall {
+                            name: "get_weather".to_string(),
+                            arguments: r#"{"location":"SF"}"#.to_string(),
+                        },
+                    }]),
+                },
+                finish_reason: Some("tool_calls".to_string()),
+            }],
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.content.len(), 2);
+        // Text block first
+        assert_eq!(result.content[0].r#type, "text");
+        assert_eq!(result.content[0].text, Some("Let me check the weather.".to_string()));
+        // Then tool_use block
+        assert_eq!(result.content[1].r#type, "tool_use");
+        assert_eq!(result.content[1].name, Some("get_weather".to_string()));
+    }
+
+    #[test]
+    fn test_tool_calls_with_empty_arguments() {
+        let openai = OpenAIResponse {
+            choices: vec![OpenAIChoice {
+                index: 0,
+                message: OpenAIResponseMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![OpenAIToolCall {
+                        id: "call_empty".to_string(),
+                        r#type: "function".to_string(),
+                        function: OpenAIFunctionCall {
+                            name: "no_args_tool".to_string(),
+                            arguments: "{}".to_string(),
+                        },
+                    }]),
+                },
+                finish_reason: Some("tool_calls".to_string()),
+            }],
+            ..basic_openai_response()
+        };
+        let result = openai_to_anthropic_response(&openai, "claude-sonnet-4-6");
+
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.content[0].r#type, "tool_use");
+        assert_eq!(result.content[0].input, Some(serde_json::json!({})));
+    }
+
     // ── Error conversion tests (Plan 02-02) ────────────────────────────────
 
     #[test]
