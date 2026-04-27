@@ -1,6 +1,11 @@
 mod config;
+mod proxy;
+mod server;
 
 use clap::Parser;
+use proxy::AppState;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use tracing::info;
 
 #[derive(Parser)]
@@ -13,23 +18,72 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt().init();
-
     let cli = Cli::parse();
 
-    match config::Config::load(&cli.config) {
-        Ok(cfg) => {
-            info!(
-                "Config loaded: {}:{}, backend={}, mappings={}",
-                cfg.server.host,
-                cfg.server.port,
-                cfg.backend.url,
-                cfg.model_mapping.len()
-            );
-        }
+    let config = match config::Config::load(&cli.config) {
+        Ok(cfg) => cfg,
         Err(e) => {
-            tracing::error!("Failed to load config: {e}");
+            eprintln!("Failed to load config: {e}");
             std::process::exit(1);
         }
+    };
+
+    // Initialize logging
+    let _guard = init_logging(&config.logging);
+
+    info!(
+        "Starting proxy on {} (backend={})",
+        config.socket_addr(),
+        config.backend.url
+    );
+
+    let state = Arc::new(AppState {
+        config: config.clone(),
+        http_client: reqwest::Client::new(),
+    });
+
+    let app = server::create_app(state);
+
+    let addr: SocketAddr = config.socket_addr().parse().unwrap();
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    info!("Proxy listening on {addr}");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .unwrap();
+
+    info!("Proxy stopped");
+}
+
+fn init_logging(logging: &config::LoggingConfig) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::{fmt, EnvFilter, prelude::*};
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+
+    if let Some(log_path) = &logging.log_file {
+        if let Some(parent) = std::path::Path::new(log_path).parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let file = std::fs::File::create(log_path).expect("Failed to create log file");
+        let (non_blocking, guard) = tracing_appender::non_blocking(file);
+
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt::layer().with_writer(std::io::stdout))
+            .with(fmt::layer().with_writer(non_blocking).with_ansi(false))
+            .init();
+
+        Some(guard)
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+        None
     }
+}
+
+async fn shutdown_signal() {
+    tokio::signal::ctrl_c()
+        .await
+        .expect("Failed to install Ctrl+C handler");
+    info!("Shutdown signal received, draining connections...");
 }
