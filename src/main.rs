@@ -39,11 +39,25 @@ async fn main() {
 
     let state = Arc::new(AppState {
         config: config.clone(),
-        http_client: reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(300))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .build()
-            .expect("Failed to build HTTP client"),
+        http_client: {
+            let mut builder = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(300))
+                .connect_timeout(std::time::Duration::from_secs(10));
+
+            // Auto-detect system proxy (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY)
+            if let Ok(proxy_url) = std::env::var("HTTPS_PROXY")
+                .or_else(|_| std::env::var("HTTPS_PROXY".to_lowercase()))
+                .or_else(|_| std::env::var("ALL_PROXY"))
+                .or_else(|_| std::env::var("HTTP_PROXY"))
+            {
+                if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+                    info!("Using proxy: {proxy_url}");
+                    builder = builder.proxy(proxy);
+                }
+            }
+
+            builder.build().expect("Failed to build HTTP client")
+        },
     });
 
     let app = server::create_app(state);
