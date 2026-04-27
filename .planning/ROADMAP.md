@@ -11,7 +11,7 @@ Build a Rust proxy that makes Claude Code believe it is talking to an Anthropic 
 - Decimal phases (2.1, 2.2): Urgent insertions (marked with INSERTED)
 
 - [x] **Phase 1: Foundation** - Server runs, accepts connections, reads config, proxies requests
-- [ ] **Phase 2: Core Protocol** - Non-streaming message conversion works end-to-end
+- [x] **Phase 2: Core Protocol** - Non-streaming message conversion works end-to-end
 - [ ] **Phase 3: Streaming & Tool Use** - SSE streaming and tool calling work correctly
 - [ ] **Phase 4: Multimodal & Deployment** - Images work, Docker deployment ready
 
@@ -42,7 +42,7 @@ Plans:
   2. Multi-turn conversations with user/assistant messages convert correctly in both directions
   3. System prompts specified in the Anthropic `system` field appear as system role messages to the backend
   4. When the backend returns an error, Claude Code receives a properly formatted Anthropic error response
-**Plans**: TBD
+**Plans**: 2 plans
 
 Plans:
 - [x] 02-01-PLAN.md -- Type definitions + request conversion (types.rs, protocol.rs)
@@ -98,6 +98,6 @@ Phases execute in numeric order: 1 -> 2 -> 3 -> 4
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Foundation | 2/2 | Complete | 2026-04-27 |
-| 2. Core Protocol | 2/? | In progress | - |
+| 2. Core Protocol | 2/2 | Complete | 2026-04-27 |
 | 3. Streaming & Tool Use | 0/? | Not started | - |
 | 4. Multimodal & Deployment | 0/? | Not started | - |
