@@ -1,6 +1,7 @@
 use axum::response::sse::Event;
 use futures_util::StreamExt;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::convert::Infallible;
 
 // ── Anthropic Streaming Event Serialization Types ─────────────────────────────
@@ -47,18 +48,11 @@ struct ContentBlockStartEvent {
 }
 
 #[derive(Serialize)]
-struct TextDelta {
-    #[serde(rename = "type")]
-    delta_type: String,
-    text: String,
-}
-
-#[derive(Serialize)]
 struct ContentBlockDeltaEvent {
     #[serde(rename = "type")]
     event_type: String,
     index: u32,
-    delta: TextDelta,
+    delta: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -109,6 +103,22 @@ struct OpenAIStreamChoice {
 #[derive(serde::Deserialize)]
 struct OpenAIStreamDelta {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<OpenAIStreamToolCallDelta>>,
+}
+
+#[derive(serde::Deserialize)]
+struct OpenAIStreamToolCallDelta {
+    pub index: u32,
+    pub id: Option<String>,
+    pub r#type: Option<String>,
+    pub function: Option<OpenAIStreamFunctionDelta>,
+}
+
+#[derive(serde::Deserialize)]
+struct OpenAIStreamFunctionDelta {
+    pub name: Option<String>,
+    pub arguments: Option<String>,
 }
 
 // ── SSE Helper ────────────────────────────────────────────────────────────────
@@ -149,8 +159,11 @@ pub struct StreamConverter {
     model: String,
     block_index: u32,
     block_started: bool,
+    current_block_type: Option<String>,  // "text" or "tool_use"
     output_token_count: u32,
     done: bool,
+    /// Track active tool calls by OpenAI index: (tool_id, tool_name, anthropic_block_index)
+    active_tool_calls: HashMap<u32, (String, String, u32)>,
 }
 
 impl StreamConverter {
@@ -161,8 +174,10 @@ impl StreamConverter {
             model,
             block_index: 0,
             block_started: false,
+            current_block_type: None,
             output_token_count: 0,
             done: false,
+            active_tool_calls: HashMap::new(),
         }
     }
 
@@ -200,7 +215,104 @@ impl StreamConverter {
         let mut events = Vec::new();
 
         if let Some(choice) = chunk.choices.first() {
-            if let Some(ref content) = choice.delta.content {
+            // Handle tool_calls in the delta
+            if let Some(ref tool_calls) = choice.delta.tool_calls {
+                for tc_delta in tool_calls {
+                    let tc_index = tc_delta.index;
+
+                    // Check if this is a new tool call (has id and/or name)
+                    let is_new_tool = tc_delta.id.is_some()
+                        || (tc_delta.function.as_ref().and_then(|f| f.name.as_ref()).is_some()
+                            && !self.active_tool_calls.contains_key(&tc_index));
+
+                    if is_new_tool {
+                        // Close any currently open block (text or previous tool_use)
+                        if self.block_started {
+                            events.push(make_sse_data(
+                                "content_block_stop",
+                                &ContentBlockStopEvent {
+                                    event_type: "content_block_stop".to_string(),
+                                    index: self.block_index,
+                                },
+                            ));
+                            self.block_index += 1;
+                        }
+
+                        // Extract id and name for this tool call
+                        let tool_id = tc_delta
+                            .id
+                            .clone()
+                            .unwrap_or_else(|| format!("call_{}", tc_index));
+                        let tool_name = tc_delta
+                            .function
+                            .as_ref()
+                            .and_then(|f| f.name.clone())
+                            .unwrap_or_else(|| "unknown".to_string());
+
+                        // Start a new tool_use content block
+                        let block_idx = self.block_index;
+                        events.push(make_sse_data(
+                            "content_block_start",
+                            &serde_json::json!({
+                                "type": "content_block_start",
+                                "index": block_idx,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": tool_id,
+                                    "name": tool_name,
+                                    "input": {}
+                                }
+                            }),
+                        ));
+
+                        self.block_started = true;
+                        self.current_block_type = Some("tool_use".to_string());
+                        self.active_tool_calls
+                            .insert(tc_index, (tool_id, tool_name, block_idx));
+
+                        // If the first chunk also has arguments, emit them as input_json_delta
+                        if let Some(ref func) = tc_delta.function {
+                            if let Some(ref args) = func.arguments {
+                                if !args.is_empty() {
+                                    events.push(make_sse_data(
+                                        "content_block_delta",
+                                        &ContentBlockDeltaEvent {
+                                            event_type: "content_block_delta".to_string(),
+                                            index: block_idx,
+                                            delta: serde_json::json!({
+                                                "type": "input_json_delta",
+                                                "partial_json": args
+                                            }),
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    } else if self.active_tool_calls.contains_key(&tc_index) {
+                        // Continuing an existing tool call — emit argument fragments
+                        if let Some(ref func) = tc_delta.function {
+                            if let Some(ref args) = func.arguments {
+                                if !args.is_empty() {
+                                    let &(_, _, block_idx) =
+                                        self.active_tool_calls.get(&tc_index).unwrap();
+                                    events.push(make_sse_data(
+                                        "content_block_delta",
+                                        &ContentBlockDeltaEvent {
+                                            event_type: "content_block_delta".to_string(),
+                                            index: block_idx,
+                                            delta: serde_json::json!({
+                                                "type": "input_json_delta",
+                                                "partial_json": args
+                                            }),
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(ref content) = choice.delta.content {
+                // Handle regular text content
                 if !content.is_empty() {
                     self.output_token_count += 1;
 
@@ -218,6 +330,7 @@ impl StreamConverter {
                             },
                         ));
                         self.block_started = true;
+                        self.current_block_type = Some("text".to_string());
                     }
 
                     // Emit content_block_delta for each non-empty content
@@ -226,10 +339,10 @@ impl StreamConverter {
                         &ContentBlockDeltaEvent {
                             event_type: "content_block_delta".to_string(),
                             index: self.block_index,
-                            delta: TextDelta {
-                                delta_type: "text_delta".to_string(),
-                                text: content.clone(),
-                            },
+                            delta: serde_json::json!({
+                                "type": "text_delta",
+                                "text": content
+                            }),
                         },
                     ));
                 }
