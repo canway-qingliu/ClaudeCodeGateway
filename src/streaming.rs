@@ -157,9 +157,7 @@ fn make_sse_data(event_type: &str, data: &impl Serialize) -> SseEventData {
 }
 
 fn sse_data_to_event(sse: SseEventData) -> Event {
-    Event::default()
-        .event(&sse.event_type)
-        .data(sse.data_json)
+    Event::default().event(&sse.event_type).data(sse.data_json)
 }
 
 fn make_sse_event(event_type: &str, data: &impl Serialize) -> Event {
@@ -189,6 +187,13 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     parts.join(": ")
 }
 
+fn response_preview(body: &[u8], max_chars: usize) -> String {
+    String::from_utf8_lossy(body)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
 // ── Stream Converter State Machine ────────────────────────────────────────────
 
 pub struct StreamConverter {
@@ -196,7 +201,7 @@ pub struct StreamConverter {
     model: String,
     block_index: u32,
     block_started: bool,
-    current_block_type: Option<String>,  // "text" or "tool_use"
+    current_block_type: Option<String>, // "text" or "tool_use"
     output_token_count: u32,
     done: bool,
     /// Track active tool calls by OpenAI index: (tool_id, tool_name, anthropic_block_index)
@@ -259,7 +264,11 @@ impl StreamConverter {
 
                     // Check if this is a new tool call (has id and/or name)
                     let is_new_tool = tc_delta.id.is_some()
-                        || (tc_delta.function.as_ref().and_then(|f| f.name.as_ref()).is_some()
+                        || (tc_delta
+                            .function
+                            .as_ref()
+                            .and_then(|f| f.name.as_ref())
+                            .is_some()
                             && !self.active_tool_calls.contains_key(&tc_index));
 
                     if is_new_tool {
@@ -611,19 +620,35 @@ pub fn create_anthropic_stream_from_request(
         };
 
         let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("<missing>")
+            .to_string();
         tracing::info!(
-            "[req:{request_id}] ← Backend stream: {} {} in {:.0}ms",
+            "[req:{request_id}] ← Backend stream: {} {} in {:.0}ms (content-type={})",
             status.as_u16(),
             status.canonical_reason().unwrap_or("Unknown"),
-            stream_start.elapsed().as_secs_f64() * 1000.0
+            stream_start.elapsed().as_secs_f64() * 1000.0,
+            content_type
         );
 
         if !status.is_success() {
             let error_body = response.bytes().await.unwrap_or_default();
             let error_str = String::from_utf8_lossy(&error_body);
+            let dump_path = format!("/tmp/gsd-resp-{}-stream-error.bin", request_id);
+            if std::fs::write(&dump_path, &error_body).is_ok() {
+                tracing::warn!(
+                    "[req:{request_id}] Backend stream error response dumped to {dump_path} ({} bytes)",
+                    error_body.len()
+                );
+            }
             tracing::warn!(
-                "[req:{request_id}] Backend stream error response (status={}):\n{}",
+                "[req:{request_id}] Backend stream error response (status={}, content-type={}, bytes={}):\n{}",
                 status.as_u16(),
+                content_type,
+                error_body.len(),
                 error_str
             );
             yield Ok(make_error_event(format!(
@@ -643,6 +668,17 @@ pub fn create_anthropic_stream_from_request(
             match chunk_result {
                 Ok(bytes) => {
                     buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+                    if chunk_count == 0 && !buffer.starts_with("data: ") && !buffer.trim_start().starts_with(':') {
+                        let dump_path = format!("/tmp/gsd-resp-{}-stream-non-sse.bin", request_id);
+                        if std::fs::write(&dump_path, buffer.as_bytes()).is_ok() {
+                            tracing::warn!(
+                                "[req:{request_id}] Backend stream first chunk is not SSE data; dumped prefix to {dump_path} (content-type={}, preview={:?})",
+                                content_type,
+                                response_preview(buffer.as_bytes(), 500)
+                            );
+                        }
+                    }
 
                     loop {
                         let sse_line;
@@ -1033,7 +1069,10 @@ mod tests {
         assert!(done_events.len() >= 2);
 
         // Find message_delta event
-        let msg_delta_event = done_events.iter().find(|e| e.event_type == "message_delta").unwrap();
+        let msg_delta_event = done_events
+            .iter()
+            .find(|e| e.event_type == "message_delta")
+            .unwrap();
         let delta_data = msg_delta_event.parse_data();
         assert_eq!(delta_data["delta"]["stop_reason"], "tool_use");
     }

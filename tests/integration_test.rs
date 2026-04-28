@@ -58,7 +58,10 @@ fn test_proxy_forwards_anthropic_request() {
             let body: serde_json::Value = r.json().unwrap();
             println!("Status: {status}");
             println!("Body: {body:#?}");
-            assert!(status.is_success(), "Request failed: {status}, body: {body}");
+            assert!(
+                status.is_success(),
+                "Request failed: {status}, body: {body}"
+            );
             // Response should be in Anthropic format
             assert_eq!(body["type"], "message");
             assert_eq!(body["role"], "assistant");
@@ -118,8 +121,11 @@ fn test_proxy_streams_response() {
             println!("Status: {status}");
             assert!(status.is_success(), "Stream request failed: {status}");
             // SSE events should contain "event:" lines
-            assert!(body.contains("event:") || body.contains("data:"),
-                "Expected SSE stream, got: {}", &body[..body.len().min(200)]);
+            assert!(
+                body.contains("event:") || body.contains("data:"),
+                "Expected SSE stream, got: {}",
+                &body[..body.len().min(200)]
+            );
         }
         Err(e) => panic!("Stream request failed: {e}"),
     }
@@ -146,22 +152,44 @@ fn test_proxy_streams_with_anthropic_events() {
             assert!(status.is_success(), "Stream request failed: {status}");
 
             // Verify Content-Type contains text/event-stream
-            let content_type = r.headers()
+            let content_type = r
+                .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            assert!(content_type.contains("text/event-stream"),
-                "Expected text/event-stream Content-Type, got: {}", content_type);
+            assert!(
+                content_type.contains("text/event-stream"),
+                "Expected text/event-stream Content-Type, got: {}",
+                content_type
+            );
 
             let body = r.text().unwrap();
 
             // Verify Anthropic streaming event sequence
-            assert!(body.contains("event: message_start"), "Missing message_start event");
-            assert!(body.contains("event: content_block_start"), "Missing content_block_start event");
-            assert!(body.contains("event: content_block_delta"), "Missing content_block_delta event");
-            assert!(body.contains("event: content_block_stop"), "Missing content_block_stop event");
-            assert!(body.contains("event: message_delta"), "Missing message_delta event");
-            assert!(body.contains("event: message_stop"), "Missing message_stop event");
+            assert!(
+                body.contains("event: message_start"),
+                "Missing message_start event"
+            );
+            assert!(
+                body.contains("event: content_block_start"),
+                "Missing content_block_start event"
+            );
+            assert!(
+                body.contains("event: content_block_delta"),
+                "Missing content_block_delta event"
+            );
+            assert!(
+                body.contains("event: content_block_stop"),
+                "Missing content_block_stop event"
+            );
+            assert!(
+                body.contains("event: message_delta"),
+                "Missing message_delta event"
+            );
+            assert!(
+                body.contains("event: message_stop"),
+                "Missing message_stop event"
+            );
         }
         Err(e) => panic!("Stream request failed: {e}"),
     }
@@ -189,10 +217,14 @@ fn test_proxy_stream_done_conversion() {
             let body = r.text().unwrap();
 
             // Response should end with event: message_stop, not "data: [DONE]"
-            assert!(body.contains("event: message_stop"),
-                "Expected message_stop event in response");
-            assert!(!body.contains("[DONE]"),
-                "OpenAI [DONE] should not appear in Anthropic-format stream");
+            assert!(
+                body.contains("event: message_stop"),
+                "Expected message_stop event in response"
+            );
+            assert!(
+                !body.contains("[DONE]"),
+                "OpenAI [DONE] should not appear in Anthropic-format stream"
+            );
         }
         Err(e) => panic!("Stream request failed: {e}"),
     }
@@ -228,7 +260,10 @@ fn test_proxy_tool_definition_conversion() {
             let status = r.status();
             let body: serde_json::Value = r.json().unwrap();
             println!("Tool response: {body:#?}");
-            assert!(status.is_success(), "Tool request failed: {status}, body: {body}");
+            assert!(
+                status.is_success(),
+                "Tool request failed: {status}, body: {body}"
+            );
             // Response should be valid Anthropic format
             assert_eq!(body["type"], "message");
             assert_eq!(body["role"], "assistant");
@@ -267,7 +302,10 @@ fn test_proxy_tool_use_roundtrip() {
         Ok(r) => {
             let status = r.status();
             let body: serde_json::Value = r.json().unwrap();
-            assert!(status.is_success(), "Tool use request failed: {status}, body: {body}");
+            assert!(
+                status.is_success(),
+                "Tool use request failed: {status}, body: {body}"
+            );
 
             // If response has tool_use, send tool_result back
             let content = body["content"].as_array().expect("content should be array");
@@ -308,7 +346,10 @@ fn test_proxy_tool_use_roundtrip() {
                     Ok(r2) => {
                         let status2 = r2.status();
                         let body2: serde_json::Value = r2.json().unwrap();
-                        assert!(status2.is_success(), "Tool result request failed: {status2}, body: {body2}");
+                        assert!(
+                            status2.is_success(),
+                            "Tool result request failed: {status2}, body: {body2}"
+                        );
                         assert_eq!(body2["type"], "message");
                     }
                     Err(e) => panic!("Tool result request failed: {e}"),
@@ -350,16 +391,23 @@ fn test_proxy_stream_with_tools() {
             let status = r.status();
             assert!(status.is_success(), "Stream+tools request failed: {status}");
 
-            let content_type = r.headers()
+            let content_type = r
+                .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            assert!(content_type.contains("text/event-stream"),
-                "Expected text/event-stream, got: {}", content_type);
+            assert!(
+                content_type.contains("text/event-stream"),
+                "Expected text/event-stream, got: {}",
+                content_type
+            );
 
             let body = r.text().unwrap();
             // Verify valid SSE events
-            assert!(body.contains("event: message_start"), "Missing message_start");
+            assert!(
+                body.contains("event: message_start"),
+                "Missing message_start"
+            );
             assert!(body.contains("event: message_stop"), "Missing message_stop");
         }
         Err(e) => panic!("Stream+tools request failed: {e}"),
@@ -396,16 +444,26 @@ fn test_proxy_parallel_tool_calls() {
             let status = r.status();
             let body: serde_json::Value = r.json().unwrap();
             println!("Parallel tool response: {body:#?}");
-            assert!(status.is_success(), "Parallel tool request failed: {status}, body: {body}");
+            assert!(
+                status.is_success(),
+                "Parallel tool request failed: {status}, body: {body}"
+            );
             assert_eq!(body["type"], "message");
 
             // Check if response has multiple tool_use blocks
             let content = body["content"].as_array().expect("content should be array");
-            let tool_use_blocks: Vec<_> = content.iter().filter(|b| b["type"] == "tool_use").collect();
+            let tool_use_blocks: Vec<_> =
+                content.iter().filter(|b| b["type"] == "tool_use").collect();
             // If backend returns multiple tool calls, verify they are all properly converted
             for block in &tool_use_blocks {
-                assert!(block["id"].as_str().unwrap_or("").len() > 0, "tool_use should have id");
-                assert!(block["name"].as_str().unwrap_or("").len() > 0, "tool_use should have name");
+                assert!(
+                    block["id"].as_str().unwrap_or("").len() > 0,
+                    "tool_use should have id"
+                );
+                assert!(
+                    block["name"].as_str().unwrap_or("").len() > 0,
+                    "tool_use should have name"
+                );
             }
         }
         Err(e) => panic!("Parallel tool request failed: {e}"),

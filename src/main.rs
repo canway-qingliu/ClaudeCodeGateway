@@ -12,21 +12,25 @@ use std::sync::Arc;
 use tracing::info;
 
 #[derive(Parser)]
-#[command(name = "anthropic-proxy", about = "Anthropic-to-OpenAI protocol proxy")]
+#[command(
+    name = "anthropic-proxy",
+    about = "Local Anthropic-to-OpenAI protocol proxy"
+)]
 struct Cli {
-    /// Path to config file
+    /// Path to config file. Defaults to ./config.toml when it exists.
     #[arg(short = 'c', long = "config")]
-    config: String,
+    config: Option<String>,
 }
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
 
-    let config = match config::Config::load(&cli.config) {
+    let config = match config::Config::load_optional(cli.config.as_deref()) {
         Ok(cfg) => cfg,
         Err(e) => {
             eprintln!("Failed to load config: {e}");
+            eprintln!("Set PROXY_BACKEND_URL or OPENAI_BASE_URL, or create config.toml from config.example.toml.");
             std::process::exit(1);
         }
     };

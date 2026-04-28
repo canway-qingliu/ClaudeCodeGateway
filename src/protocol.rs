@@ -177,7 +177,9 @@ pub fn anthropic_to_openai_request(
     Ok(OpenAIRequest {
         model,
         messages,
-        max_tokens: anthropic_req.max_tokens.map(|tokens| tokens.min(MAX_OPENAI_MAX_TOKENS)),
+        max_tokens: anthropic_req
+            .max_tokens
+            .map(|tokens| tokens.min(MAX_OPENAI_MAX_TOKENS)),
         temperature: anthropic_req.temperature,
         top_p: anthropic_req.top_p,
         stop,

@@ -31,6 +31,13 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     parts.join(": ")
 }
 
+fn response_preview(body: &[u8], max_chars: usize) -> String {
+    String::from_utf8_lossy(body)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
 pub async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
@@ -178,8 +185,8 @@ pub async fn proxy_handler(
     );
 
     if is_stream {
-        let backend_method =
-            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
+        let backend_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+            .unwrap_or(reqwest::Method::POST);
         tracing::info!(
             "[req:{rid}] Streaming response opened immediately; backend request will run inside SSE body"
         );
@@ -192,9 +199,8 @@ pub async fn proxy_handler(
             original_model,
             rid.clone(),
         );
-        let sse = Sse::new(stream).keep_alive(
-            axum::response::sse::KeepAlive::new().interval(Duration::from_secs(10)),
-        );
+        let sse = Sse::new(stream)
+            .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(10)));
         return sse.into_response();
     }
 
@@ -210,13 +216,20 @@ pub async fn proxy_handler(
     match result {
         Ok(resp) => {
             let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("<missing>")
+                .to_string();
             let t_backend = t_backend_start.elapsed();
 
             tracing::info!(
-                "[req:{rid}] ← Backend: {} {} in {:.0}ms",
+                "[req:{rid}] ← Backend: {} {} in {:.0}ms (content-type={})",
                 status.as_u16(),
                 status.canonical_reason().unwrap_or("Unknown"),
-                t_backend.as_secs_f64() * 1000.0
+                t_backend.as_secs_f64() * 1000.0,
+                content_type
             );
 
             // ── Backend error path ────────────────────────────────────────
@@ -292,7 +305,19 @@ pub async fn proxy_handler(
                         .into_response()
                 }
                 Err(e) => {
-                    tracing::error!("[req:{rid}] Failed to parse OpenAI response: {e}");
+                    let dump_path = format!("/tmp/gsd-resp-{}-parse-error.bin", rid);
+                    if std::fs::write(&dump_path, &body_bytes).is_ok() {
+                        tracing::warn!(
+                            "[req:{rid}] Backend response dumped to {dump_path} after parse error ({} bytes)",
+                            body_bytes.len()
+                        );
+                    }
+                    tracing::error!(
+                        "[req:{rid}] Failed to parse OpenAI response: {e}; content-type={}; bytes={}; preview={:?}",
+                        content_type,
+                        body_bytes.len(),
+                        response_preview(&body_bytes, 500)
+                    );
                     let total = start.elapsed();
                     tracing::info!(
                         "[req:{rid}] ✗ Response parse failed in {:.0}ms",
