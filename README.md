@@ -1,54 +1,46 @@
 # anthropic-proxy
 
-本地 Anthropic 到 OpenAI 协议代理，让 Claude Code 可以通过 OpenAI 兼容后端运行。
+[![Rust](https://img.shields.io/badge/rust-1.80+-orange.svg)](https://www.rust-lang.org)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-它会在本机启动一个 Anthropic 兼容 API 服务，接收 Claude Code 的 `/v1/messages` 请求，转换成 OpenAI Chat Completions 格式发给后端，再把响应转换回 Claude Code 能识别的 Anthropic 格式。
+本地 Anthropic → OpenAI 协议代理。启动一个 Anthropic 兼容的 API 服务，把 Claude Code 的请求实时转成 OpenAI 格式发给后端，再把响应转回来。零依赖部署，一个二进制搞定。
 
-适合场景：本地运行、无需部署服务、用一个小工具把 Claude Code 接到 OpenAI 兼容网关。
-
-## 功能概览
-
-- 支持 Anthropic Messages API：`/v1/messages`
-- 支持 OpenAI Chat Completions 后端：`/v1/chat/completions`
-- 支持流式输出 SSE
-- 支持 Tool Use / 函数调用转换
-- 支持模型名映射
-- 支持后端 HTTP 代理
-- 支持终端日志和文件日志
-- 默认只监听 `127.0.0.1`，适合本地使用
-
-## 最快启动
-
-准备一个 OpenAI 兼容后端地址，例如：
-
-```text
-https://api.openai.com
+```
+Claude Code ──Anthropic──▶  anthropic-proxy  ──OpenAI──▶  后端网关
+  (本地)      /v1/messages    (127.0.0.1:8080)  /v1/chat/    (OpenAI 兼容)
+                                                      completions
 ```
 
-启动代理：
+## 目录
+
+- [快速开始](#快速开始)
+- [配置方式](#配置方式)
+  - [环境变量（零文件）](#环境变量零文件)
+  - [配置文件（推荐）](#配置文件推荐)
+- [配置项详解](#配置项详解)
+- [手动测试](#手动测试)
+- [构建与安装](#构建与安装)
+- [排错指南](#排错指南)
+- [技术栈](#技术栈)
+- [开发命令](#开发命令)
+
+## 快速开始
 
 ```bash
+# 设置后端地址
 export OPENAI_BASE_URL="https://api.openai.com"
+
+# 启动代理
 cargo run
 ```
 
-启动后本地地址是：
-
-```text
-http://127.0.0.1:8080
-```
-
-健康检查：
+代理监听 `http://127.0.0.1:8080`。验证：
 
 ```bash
-curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/health   # → OK
 ```
 
-返回 `OK` 表示代理已启动。
-
-## Claude Code 使用方式
-
-让 Claude Code 访问本地代理，并把你的后端 API Key 填给 Claude Code。
+### 接入 Claude Code
 
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
@@ -56,29 +48,38 @@ export ANTHROPIC_API_KEY="你的后端 API Key"
 claude
 ```
 
-代理会把 Claude Code 发来的 `x-api-key` 转成后端需要的：
+代理自动将 `x-api-key` 头转为 `Authorization: Bearer <key>` 发给后端。
 
-```text
-Authorization: Bearer <你的后端 API Key>
+> **注意**：`ANTHROPIC_BASE_URL` 填根地址（不带 `/v1/messages`），除非你的 Claude Code 版本要求完整路径。
+
+## 配置方式
+
+### 环境变量（零文件）
+
+至少需要一个后端地址即可启动，无需任何配置文件：
+
+```bash
+export OPENAI_BASE_URL="https://api.openai.com"   # 必填
 ```
 
-注意：Base URL 通常填写 `http://127.0.0.1:8080`，不要带 `/v1/messages`。除非你的 Claude Code 配置项明确要求填写完整接口地址。
+完整变量列表：
 
-如果 `ANTHROPIC_BASE_URL` 没有生效，请使用你当前 Claude Code 版本支持的 API Base URL 配置方式，目标地址仍然填：
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| `PROXY_BACKEND_URL` | 后端基础 URL（优先级最高） | - |
+| `OPENAI_BASE_URL` | 后端基础 URL | - |
+| `PROXY_HOST` | 监听地址 | `127.0.0.1` |
+| `PROXY_PORT` | 监听端口 | `8080` |
+| `PROXY_LOG_FILE` | 日志文件路径 | 仅终端 |
+| `PROXY_URL` | HTTP 代理地址 | - |
 
-```text
-http://127.0.0.1:8080
-```
+> **优先级**：`PROXY_BACKEND_URL` > `OPENAI_BASE_URL`。所有环境变量覆盖配置文件同名项。未设置 `PROXY_URL` 时，自动检测 `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY`。
 
-## 推荐配置文件方式
-
-复制示例配置：
+### 配置文件（推荐）
 
 ```bash
 cp config.example.toml config.toml
 ```
-
-编辑 `config.toml`：
 
 ```toml
 [server]
@@ -92,7 +93,7 @@ url = "https://api.openai.com"
 log_file = "logs/proxy.log"
 
 [proxy]
-# 如果访问后端需要本地代理，取消下一行注释
+# 需要代理访问后端时取消注释
 # url = "http://127.0.0.1:7897"
 
 [model_mapping]
@@ -100,116 +101,46 @@ log_file = "logs/proxy.log"
 "claude-opus-4-7" = "gpt-4o"
 ```
 
-启动：
-
 ```bash
-cargo run
+cargo run                           # 默认读取 config.toml
+cargo run -- --config my.toml       # 指定配置文件
 ```
 
-如果配置文件不叫 `config.toml`，可以显式指定：
+## 配置项详解
 
-```bash
-cargo run -- --config config.toml
-```
+### `[server]` — 监听地址与端口
 
-## 配置说明
+默认 `127.0.0.1:8080`。不建议改为 `0.0.0.0` 除非明确需要局域网访问。
 
-### server
+### `[backend]` — 后端网关
 
-```toml
-[server]
-host = "127.0.0.1"
-port = 8080
-```
+代理将请求转发到 `<backend.url>/v1/chat/completions`。任何 OpenAI 兼容网关均可接入。
 
-`host` 是监听地址。默认建议保持 `127.0.0.1`，只允许本机访问。
+### `[model_mapping]` — 模型名映射
 
-`port` 是本地端口。默认是 `8080`。
+Claude Code 发的是 Anthropic 模型名（如 `claude-sonnet-4-6`），如果后端只认 OpenAI 模型名，在此配置映射。未匹配的模型名原样透传。
 
-### backend
+### `[proxy]` — HTTP 代理
 
-```toml
-[backend]
-url = "https://api.openai.com"
-```
+网络需要代理才能到达后端时配置。等价于 `PROXY_URL` 环境变量。
 
-`url` 是 OpenAI 兼容后端的基础地址。代理会把 Claude Code 的 `/v1/messages` 转发到：
+### `[logging]` — 文件日志
 
-```text
-<backend.url>/v1/chat/completions
-```
+配置后日志同时输出到终端和文件。运行时可用 `RUST_LOG=debug` 开启详细日志。
 
-### model_mapping
+## 功能概览
 
-```toml
-[model_mapping]
-"claude-sonnet-4-6" = "gpt-4o"
-```
-
-Claude Code 发送的是 Anthropic 模型名。如果你的后端只支持 OpenAI 模型名，可以在这里映射。
-
-没有配置映射的模型会原样转发。
-
-### proxy
-
-```toml
-[proxy]
-url = "http://127.0.0.1:7897"
-```
-
-如果你的网络访问后端需要代理，在这里配置 HTTP 代理。
-
-也可以用环境变量：
-
-```bash
-export PROXY_URL="http://127.0.0.1:7897"
-```
-
-### logging
-
-```toml
-[logging]
-log_file = "logs/proxy.log"
-```
-
-配置后日志会同时输出到终端和文件。
-
-## 环境变量
-
-没有 `config.toml` 时，至少需要设置一个后端地址：
-
-```bash
-export OPENAI_BASE_URL="https://api.openai.com"
-```
-
-完整环境变量：
-
-```bash
-PROXY_BACKEND_URL=https://api.openai.com
-OPENAI_BASE_URL=https://api.openai.com
-PROXY_HOST=127.0.0.1
-PROXY_PORT=8080
-PROXY_LOG_FILE=logs/proxy.log
-PROXY_URL=http://127.0.0.1:7897
-```
-
-优先级说明：
-
-- `PROXY_BACKEND_URL` 优先于 `OPENAI_BASE_URL`
-- 环境变量会覆盖 `config.toml` 中的同名配置
-- `PROXY_URL` 优先于配置文件里的 `[proxy].url`
-
-如果没有设置 `PROXY_URL`，程序还会尝试读取这些通用代理变量：
-
-```bash
-HTTPS_PROXY=http://127.0.0.1:7897
-ALL_PROXY=http://127.0.0.1:7897
-HTTP_PROXY=http://127.0.0.1:7897
-```
+- Anthropic Messages API → OpenAI Chat Completions 双向转换
+- SSE 流式输出（含 `message_start` / `content_block_delta` / `message_stop` 等完整事件序列）
+- Tool Use 定义与调用转换，支持并行工具调用
+- 模型名映射 + 请求/响应字段适配
+- `x-api-key` → `Authorization: Bearer` 自动转换
+- 调试 dump：解析失败的响应和发送失败的请求自动保存到 `/tmp/`
+- 仅监听 `127.0.0.1`，本地安全
 
 ## 手动测试
 
-### 检查服务
+### 健康检查
 
 ```bash
 curl http://127.0.0.1:8080/health
@@ -224,9 +155,7 @@ curl http://127.0.0.1:8080/v1/messages \
   -d '{
     "model": "claude-sonnet-4-6",
     "max_tokens": 128,
-    "messages": [
-      {"role": "user", "content": "用一句话打个招呼。"}
-    ]
+    "messages": [{"role": "user", "content": "用一句话打个招呼。"}]
   }'
 ```
 
@@ -240,137 +169,82 @@ curl -N http://127.0.0.1:8080/v1/messages \
     "model": "claude-sonnet-4-6",
     "max_tokens": 128,
     "stream": true,
-    "messages": [
-      {"role": "user", "content": "从 1 数到 5。"}
-    ]
+    "messages": [{"role": "user", "content": "从 1 数到 5。"}]
   }'
 ```
 
-## 构建和安装
-
-开发运行：
+## 构建与安装
 
 ```bash
-cargo run
+cargo run                                    # 开发运行
+cargo build --release                        # Release 构建
+./target/release/anthropic-proxy --config config.toml  # 运行
+
+cargo install --path .                       # 安装到系统
+anthropic-proxy --config config.toml         # 全局运行
 ```
 
-构建 release：
-
-```bash
-cargo build --release
-```
-
-运行 release 二进制：
-
-```bash
-./target/release/anthropic-proxy --config config.toml
-```
-
-安装到本机：
-
-```bash
-cargo install --path .
-```
-
-安装后运行：
-
-```bash
-anthropic-proxy --config config.toml
-```
-
-## 日志和排错
-
-### 开启详细日志
-
-```bash
-RUST_LOG=debug cargo run
-```
+## 排错指南
 
 ### 后端连接超时
 
-典型日志：
-
-```text
+```
 tcp connect error: Operation timed out
 ```
 
-含义：本地代理连不上后端。
+**排查**：`backend.url` 是否正确 → 网络和 DNS → 后端服务是否可达 → 是否需要配置 `PROXY_URL`。
 
-处理方式：
+### 响应解析失败
 
-- 检查 `backend.url` 是否正确
-- 检查网络和 DNS
-- 检查后端服务是否可用
-- 如果需要代理，配置 `PROXY_URL`
-
-### 后端返回 200 OK 但解析失败
-
-典型日志：
-
-```text
+```
 Failed to parse OpenAI response: expected value at line 1 column 1
 ```
 
-含义：后端 HTTP 状态码是 `200 OK`，但响应体不是 OpenAI Chat Completions JSON。
+HTTP 200 但 body 不是合法 JSON。常见原因：
 
-常见原因：
-
-- `backend.url` 配成了网页地址，不是 API 地址
-- 后端返回 HTML、纯文本或空响应
-- 非流式请求收到了 SSE 响应
-- API Key 无效，但网关用 HTTP 200 包装了错误
+- `backend.url` 配成了网页地址而非 API 地址
+- 后端返回了 HTML / 纯文本 / 空响应
+- API Key 无效，网关用 HTTP 200 包装了错误
 - 映射后的模型名后端不支持
 
-代理会把解析失败的响应保存到：
-
-```text
-/tmp/gsd-resp-<request-id>-parse-error.bin
-```
-
-也会在日志中打印响应 `content-type`、字节数和前 500 个字符 preview。
+代理会将问题响应的原始内容保存到 `/tmp/gsd-resp-*-parse-error.bin`，并在日志打印 content-type、字节数和前 500 字符预览。
 
 ### 请求体 dump
 
-后端发送失败时，代理会把转换后的 OpenAI 请求体保存到：
+后端发送失败时，转换后的 OpenAI 请求体会保存到：
 
-```text
-/tmp/gsd-req-<request-id>-send-error.json
-/tmp/gsd-req-<request-id>-stream-send-error.json
+```
+/tmp/gsd-req-<id>-send-error.json
+/tmp/gsd-req-<id>-stream-send-error.json
 ```
 
-这些文件可用于手动复现后端请求。
+可直接用于 `curl` 复现。
+
+## 技术栈
+
+| 组件 | 选型 |
+|------|------|
+| 语言 | Rust (edition 2021) |
+| 异步运行时 | Tokio |
+| HTTP 服务 | Axum 0.8 |
+| HTTP 客户端 | reqwest 0.12 |
+| 序列化 | serde + serde_json |
+| 配置 | TOML + clap |
+| 日志 | tracing + tracing-subscriber |
+| 流式处理 | futures-util + async-stream |
 
 ## 开发命令
 
-格式化：
-
 ```bash
-cargo fmt
+cargo fmt                  # 格式化
+cargo fmt --check          # 检查格式
+cargo clippy               # Lint
+cargo test --bin anthropic-proxy   # 单元测试
+cargo test                 # 全部测试（集成测试需 TEST_API_KEY）
 ```
 
-检查格式：
+## 安全
 
-```bash
-cargo fmt --check
-```
-
-运行离线单元测试：
-
-```bash
-cargo test --bin anthropic-proxy
-```
-
-运行全部测试：
-
-```bash
-cargo test
-```
-
-注意：集成测试可能需要设置 `TEST_API_KEY`，否则会失败。
-
-## 安全说明
-
-- 默认监听 `127.0.0.1`，只允许本机访问。
-- 不建议把 `host` 改成 `0.0.0.0`，除非明确需要局域网访问。
-- 代理不会持久化保存 API Key，但运行时会透传请求 Header。
-- `/tmp` 下的调试 dump 文件可能包含请求内容和上下文，排查完成后建议删除。
+- 默认仅监听 `127.0.0.1`，不暴露到网络
+- API Key 不落盘，运行时透传
+- `/tmp/gsd-*` 调试文件含请求内容，排查后建议清理
